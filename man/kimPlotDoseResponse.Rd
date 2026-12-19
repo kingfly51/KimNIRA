@@ -2,7 +2,7 @@
 % Please edit documentation in R/kimDose.R
 \name{kimPlotDoseResponse}
 \alias{kimPlotDoseResponse}
-\title{Plot the dose-response of NIRA benefits}
+\title{Plot the ranks of NIRA benefits by dose}
 \usage{
 kimPlotDoseResponse(x)
 }
@@ -14,5 +14,5 @@ A ggplot object (logit doses on the x axis; equal-probability doses,
   if any, are shown as a separate facet of ranks).
 }
 \description{
-Plot the dose-response of NIRA benefits
+Plot the ranks of NIRA benefits by dose
 }

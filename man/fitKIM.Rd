@@ -29,7 +29,8 @@ fitKIM(
   allow_overnight = FALSE,
   time_unit = "auto",
   beeps_per_day = NULL,
-  support = NULL
+  support = NULL,
+  person_mean_adjustment = FALSE
 )
 }
 \arguments{
@@ -120,7 +121,27 @@ it replaces `screen`: every `TRUE` cell enters the refit and every `FALSE`
 cell is fixed at zero. The diagonal is not treated specially, so callers
 who want to retain self-persistence must set it to `TRUE`. Intended for
 simulation studies that compare screening rules on a common support.
+Labeled axes are matched to the node names independently. Unlabeled
+axes use the order in `vars`. Missing entries are invalid.
 `NULL` (default) uses `screen`.}
+
+\item{person_mean_adjustment}{Logical. Default FALSE reproduces the original
+  temporal model. TRUE adds each participant's means of all lagged binary
+  predictors as fixed covariates in both estimation stages. Means use only
+  the predictor rows of retained pairs. They are never screened or used as
+  random slopes. This option is independent of `estimate_between`.
+  Mean covariates are standardized over retained pairs for numerical
+  stability. Returned coefficients and intercepts use the original scale.
+  A failed fit or convergence error stops the adjusted analysis before
+  unreliable estimates can be used for screening or simulation.
+
+  With adjustment the linear predictor for person k is
+  `a + u[k] + G mean_x[k, ] + J[k] x` (matrix products). The observed
+  lagged means are held fixed throughout all simulated conditions. For
+  common slopes, the equivalent regression on deviations and means has
+  coefficients J and J + G, respectively. G is a contextual coefficient
+  matrix, distinct from the descriptive between-person network.
+  The adjustment does not model residual contemporaneous associations.}
 }
 \value{
 A `"dynaNIRA_kim"` list with `J`, `h`, `support` (p x p logical, the
@@ -133,6 +154,16 @@ A `"dynaNIRA_kim"` list with `J`, `h`, `support` (p x p logical, the
   for `"bonferroni"`, the nominal level for `"fdr"`/`"uncorrected"`, and
   `NA` otherwise), `person_shifts`, `person_sd`, `between_network`, spectral
   diagnostics, and call metadata.
+
+  `person_mean_adjustment` is also saved in `settings` for bootstrap refits.
+  When TRUE, `lag_person_means` contains one row per participant in
+  `person_ids` order. `person_mean_coefficients` stores G (outcomes by
+  predictors), `fixed_intercept` stores a and `random_intercepts` stores
+  u. Aliased mean terms are NA and make no additional contribution.
+  `h` is the equal-person mean of the effective intercepts and
+  `person_shifts` contains their centered deviations. `person_sd` then
+  describes these combined deviations. To compare models at the same
+  logit shift, supply the main model's `delta` to `runKIMNIRA`.
 
   For `between_person = "res"` it additionally carries `person_J`
   (`n_persons x p x p`, person k's transition matrix, whose mean over persons
@@ -164,4 +195,10 @@ slopes, so each person also gets their own transition matrix).
 Edges are screened before the reported weights are computed: a cell of J is
 kept only if it is distinguishable from zero, and the kept cells are then
 refitted without a penalty. See `screen`.
+
+A failed node model, a convergence error or a non-identifiable lag
+coefficient stops fitting. Remove constant or redundant predictors, or
+revise the design, before interpreting a network. Random-effect boundary
+fits are flagged separately. Legacy fits with failed nodes must be refitted
+before intervention analysis.
 }

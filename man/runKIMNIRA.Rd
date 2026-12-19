@@ -33,7 +33,8 @@ runKIMNIRA(
 
 \item{method}{Monte Carlo or dense exact finite-state calculation. The exact
 engine is dense over `2^p` states, so its cost grows roughly as `2^(3p)` and
-memory as `4^p`; it fails on the allocation rather than at a fixed node count.
+memory as `4^p`. The default size limit is 12 nodes, controlled by
+`options(KimNIRA.max_exact_p = 12L)`.
 Use `"mc"` where that is not affordable.}
 
 \item{n_sim}{Number of Monte Carlo trajectories. Default 5000.}
@@ -53,7 +54,8 @@ Kept for compatibility with `warmup`; see there.}
 \item{verbose}{Logical.}
 
 \item{delta}{Fixed signed log-odds shift: one value for every target, or one
-value per target (named or in node order). Prefer specifying it explicitly;
+value per target. Supply an unnamed vector in node order or name every
+node exactly once. A scalar applies to every target. Prefer specifying it explicitly;
 the default `intervention_sd x SD(h)` depends on the spread of the fitted
 intercepts and therefore changes with `between_person`.}
 
@@ -130,6 +132,9 @@ A `"kim_nira_result"` list (summary, ranked_targets,
   average. These are outcome-node decompositions, not path-specific causal
   mediation effects. The total-effect ranking remains in `rank`;
   `spillover_rank` ranks the effects after excluding the target node.
+  In exact calculations, benefits within 1e-12 of the leading value in a
+  tie group share its rank. The tolerance is 1e-9 for stationary
+  probability calibration. These tolerances affect numerical ranking only.
 
   Two quantities are deliberately kept distinct. `$effects` estimates
   `Delta_j_stat`, the change in the stationary mean of g(S) under a sustained

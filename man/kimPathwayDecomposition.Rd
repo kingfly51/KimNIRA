@@ -9,7 +9,9 @@ kimPathwayDecomposition(x, delta = NULL, timing = TRUE, horizon = 50L)
 \arguments{
 \item{x}{A `"kim_nira_result"` (its fit and dose are used) or a fit.}
 
-\item{delta}{Dose (scalar or per node) when `x` is a fit.}
+\item{delta}{Dose (scalar or per node) when `x` is a fit. An explicit
+dose overrides the dose from a result. Use nonzero doses of the same
+sign for all active targets. Zero doses are allowed.}
 
 \item{timing}{Compute the half-effect time.}
 

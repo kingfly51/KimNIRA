@@ -17,7 +17,7 @@ kimDoseResponse(
 \arguments{
 \item{fit}{A `"dynaNIRA_kim"` fit.}
 
-\item{deltas}{Signed logit doses (same sign as the intervention direction).
+\item{deltas}{Distinct signed logit doses (same sign as the intervention direction).
 Default: 0.25, 0.5, 1, 1.5, 2 and 3 logits.}
 
 \item{target_dp}{Optional probability changes for equal-probability doses, e.g.

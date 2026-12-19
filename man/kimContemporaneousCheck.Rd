@@ -2,39 +2,66 @@
 % Please edit documentation in R/kimContemporaneous.R
 \name{kimContemporaneousCheck}
 \alias{kimContemporaneousCheck}
-\title{Check the conditional-independence (no contemporaneous dependence) assumption}
+\title{Diagnose residual contemporaneous associations in a fitted KIM}
 \usage{
 kimContemporaneousCheck(kim_fit, data, p_adjust = "holm")
 }
 \arguments{
-\item{kim_fit}{A `"dynaNIRA_kim"` fit (its time rules are reused).}
+\item{kim_fit}{A \code{fitKIM} result with saved settings.}
 
-\item{data}{The data used to fit it.}
+\item{data}{Original data supplied to \code{fitKIM}.}
 
-\item{p_adjust}{Multiplicity adjustment across nodes (default `"holm"`).}
+\item{p_adjust}{A method accepted by \code{stats::p.adjust} (default Holm).}
 }
 \value{
-A list with `tests` (one row per node: likelihood-ratio statistic,
-  df, p-value and adjusted p-value for the block of within-person
-  contemporaneous terms) and `coefficients` (p x p matrix; entry [i, j] is
-  the within-person log-odds association of s_j(t+1) with s_i(t+1) given
-  s(t); the diagonal is NA).
+A \code{kim_contemporaneous_check} list containing
+\item{tests}{Conventional node-wise LR results with \code{node}, \code{lr},
+  \code{df}, \code{p_value} and \code{p_adjusted}.}
+\item{coefficients}{Matrix of within-person log-odds coefficients.
+  Rows are outcomes and columns are contemporaneous predictors.}
+\item{note}{Interpretation of the two diagnostics.}
+\item{cluster_tests}{Participant-clustered joint Wald results with
+  \code{node}, \code{wald}, \code{df}, \code{p_value}, \code{p_adjusted}
+  and \code{status}.}
+\item{cluster_se}{Cluster-robust standard errors in the same layout as
+  \code{coefficients}. Diagonals and unavailable entries are \code{NA}.}
+\item{n_persons, n_pairs}{Numbers of participants and retained pairs.}
+\item{p_adjust}{Multiplicity adjustment method.}
 }
 \description{
-The KIM transition kernel assumes that, given s(t), the nodes at t+1 are
-independent. This function adds the other nodes' contemporaneous states
-s_j(t+1) to each node's lagged logistic regression and tests whether they
-carry information beyond s(t). Contemporaneous states are centred within
-person and the person means of both the lagged and the contemporaneous
-predictors are included, so a positive result is not produced merely by
-persons who are high on everything (between-person association).
+Test whether the other nodes at the response occasion add information
+about each binary outcome given the lagged states and person means.
+The diagnostic reuses the fitted time rules and retained participants.
 }
 \details{
-This is a diagnostic of the working assumption, not an estimator. Unpenalised
-`glm` fits are used, so it is intended for the moderate p at which the exact
-engine is used. Nonzero within-person contemporaneous coefficients mean that
-part of the dependence between symptoms occurs within one observation
-interval; the synchronous KIM then treats that dependence as absent, and the
-spillover part of NIRA effects is typically understated when the
-contemporaneous associations are positive.
+For each node, two auxiliary binomial logistic regressions are fitted
+to the retained pairs. Both include all lagged states, their person means
+and the person means of the other response-occasion states. The full
+regression adds the other response-occasion states centered within person.
+The joint null is that the coefficients of this added block are zero.
+
+For repeated measurements, use \code{cluster_tests}. The Wald statistic
+uses \code{sandwich::vcovCL} on the full regression with participant ID
+as the cluster, \code{type = "HC1"} and \code{cadjust = TRUE}. This
+allows correlated scores within participants and assumes independent
+participants. The chi-squared reference distribution is asymptotic in
+the number of participants and can be unreliable with few clusters.
+The conventional likelihood-ratio (LR) results in \code{tests} retain
+the model-based chi-squared reference, which ignores clustering.
+Multiplicity adjustment is applied separately to the two sets of tests.
+
+Degrees of freedom equal the increase in model rank. Aliased terms
+are omitted. A constant outcome, failed regression or empty added block
+gives missing tests. Too few clusters for the block or a singular
+clustered covariance gives a missing Wald test. See \code{status}.
+Missing tests count toward the original family size for adjustment.
+
+These auxiliary regressions do not change the fitted transition model.
+Residual associations do not establish causal direction or determine
+the size or direction of bias in projected intervention effects.
+}
+\references{
+Zeileis A, Koell S, Graham N (2020). Various Versatile
+Variances: An Object-Oriented Implementation of Clustered Covariances
+in R. Journal of Statistical Software, 95(1). \doi{10.18637/jss.v095.i01}.
 }

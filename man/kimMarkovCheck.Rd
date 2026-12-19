@@ -40,7 +40,8 @@ working threshold, not a universal scientific cutoff.}
 
 \item{context}{Optional column names for observed transition context, such as
 morning/evening. Response-occasion values enter both models as fixed
-effects. No context is inferred.}
+effects. Choose predictors available independently of the response.
+The response nodes themselves cannot be used as context.}
 
 \item{seed}{Seed for resampling; restored on exit.}
 
@@ -50,6 +51,7 @@ effects. No context is inferred.}
 A kim_markov_check list with recommendation, overall and node score
   tables, person-level gains, out-of-fold predictions, pairing audit, outer
   split indices, fit issues and settings.
+  \code{settings$person_mean_adjustment} records the inherited option.
   `issue_details` distinguishes singular, warning and error events, preserving
   original messages. `fit_diagnostics` gives one row per node/model/outer fold,
   with status, training/validation counts and valid-prediction counts.
@@ -62,11 +64,22 @@ three-occasion windows. This is a predictive sensitivity analysis, not a test
 proving the Markov property, and its output cannot be used by runKIMNIRA.
 }
 \details{
-Time rules, min_obs, between_person, screen and slope_structure are
-  inherited from kim_fit. Only fitted persons are analysed. Both models use the
-  same eligible triplets and outer folds, and there is no penalty tuning: the
-  same random-effect structure is used, with additional random lag-2 slopes
-  for res. Outer validation estimates interpolation into held-out time blocks
+The diagnostic inherits the time rules, \code{min_obs},
+  \code{between_person}, \code{slope_structure} and
+  \code{person_mean_adjustment} from \code{kim_fit}. Both regressions use
+  all lagged predictors at the specified orders on the same eligible
+  triplets and folds. The main fit's edge screening is not repeated.
+
+  When \code{person_mean_adjustment = TRUE}, each fold computes a mean
+  for each participant, predictor and lag from its training triplets after
+  applying \code{cv_gap}. Training means and scaling parameters are reused
+  for validation. Both models include the same lag-1 means. The joint
+  model also includes lag-2 means. Mean terms and optional context are
+  fixed effects only. Random slopes in \code{"res"} apply to raw lagged
+  states. With FALSE or a legacy fit missing this setting, no means are
+  added. A participant without training observations cannot be predicted.
+
+  Outer validation estimates interpolation into held-out time blocks
   within known persons, not strictly prospective forecasting or
   generalisation to new persons.
 
