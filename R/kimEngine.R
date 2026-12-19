@@ -31,17 +31,46 @@
   invisible(TRUE)
 }
 
+# Numerical ties are grouped relative to the largest value in each group.
+# Keep all estimates at full precision. The looser tolerance is for the
+# root-finding step of exact stationary probability calibration.
+.kim_benefit_rank <- function(x, calibrated = FALSE) {
+  tol <- if (calibrated) 1e-9 else 1e-12
+  idx <- order(x, decreasing = TRUE, na.last = NA)
+  ranks <- rep(NA_integer_, length(x))
+  first <- 1L
+  for (i in seq_along(idx)) {
+    if (x[idx[first]] - x[idx[i]] > tol) first <- i
+    ranks[idx[i]] <- first
+  }
+  ranks
+}
+
 # Recycle a scalar dose to every target, or validate a per-target dose vector.
 .kim_expand_delta <- function(delta, vars) {
   p <- length(vars)
-  if (length(delta) == 1L) delta <- rep(delta, p)
-  if (length(delta) != p || any(!is.finite(delta)))
+  if (!is.numeric(delta) || !is.null(dim(delta)) ||
+      !length(delta) || any(!is.finite(delta)))
     stop("delta must be one finite value or one finite value per node.", call. = FALSE)
-  if (!is.null(names(delta)) && all(nzchar(names(delta)))) {
-    if (!setequal(names(delta), vars)) stop("Named delta must name every node exactly once.")
+  if (length(delta) == 1L) {
+    delta <- rep(unname(delta), p)
+  } else if (length(delta) != p) {
+    stop("delta must be one finite value or one finite value per node.", call. = FALSE)
+  } else if (!is.null(names(delta))) {
+    if (anyNA(names(delta)) || any(!nzchar(names(delta))) ||
+        anyDuplicated(names(delta)) || !setequal(names(delta), vars))
+      stop("Named delta must name every node exactly once.", call. = FALSE)
     delta <- delta[vars]
   }
   stats::setNames(as.numeric(delta), vars)
+}
+
+# Protect downstream calculations on legacy fits with placeholder coefficients.
+.kim_check_fitted_nodes <- function(fit) {
+  if (length(fit$node_fit_failed))
+    stop("Refit the model before projecting outcomes. Failed nodes: ",
+         paste(fit$node_fit_failed, collapse = ", "), call. = FALSE)
+  invisible(NULL)
 }
 
 .kim_transition <- function(J, b) {
@@ -111,6 +140,7 @@
 }
 
 .kim_baselines <- function(fit) {
+  .kim_check_fitted_nodes(fit)
   shifts <- fit$person_shifts
   if (is.null(shifts) || !nrow(shifts)) return(matrix(fit$h, nrow = 1))
   sweep(shifts, 2, fit$h, "+")

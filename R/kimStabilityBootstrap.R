@@ -158,11 +158,14 @@ kimStabilityBootstrap<-function(obj,data,n_boot=2000L,seed=2025L,
   ints<-t(vapply(seq_len(p),function(j)ci(eff[,j],obj$effects[j]),numeric(2)))
   benefit<-if(obj$params$intervention_type=="alleviating")-eff else eff
   rankprops<-matrix(0,p,p,dimnames=list(fit$vars,paste0("rank_",seq_len(p))))
+  calibrated <- isTRUE(recalibrate) && identical(obj$params$dose_scale, "probability") &&
+    identical(obj$params$calibrate_on, "stationary")
   for(r in seq_len(nrow(eff))){
-    values<-sort(unique(benefit[r,]),decreasing=TRUE);pos<-1L
-    for(v in values){
-      nodes<-which(benefit[r,]==v);m<-length(nodes)
-      rankprops[nodes,pos:(pos+m-1L)]<-rankprops[nodes,pos:(pos+m-1L)]+1/m;pos<-pos+m
+    rk <- if (obj$method == "exact") .kim_benefit_rank(benefit[r,], calibrated) else
+      rank(-benefit[r,], ties.method = "min")
+    for(pos in unique(rk)){
+      nodes<-which(rk==pos);m<-length(nodes)
+      rankprops[nodes,pos:(pos+m-1L)]<-rankprops[nodes,pos:(pos+m-1L)]+1/m
     }
   }
   rankprops<-rankprops/nrow(eff)

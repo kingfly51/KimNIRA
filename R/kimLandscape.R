@@ -728,6 +728,7 @@ kimPlotLandscape <- function(x, conditions = NULL, per_state = FALSE,
 kimMixing <- function(fit, persons = c("typical", "all")) {
   persons <- match.arg(persons)
   if (!inherits(fit, "dynaNIRA_kim")) stop("fit must come from fitKIM().")
+  .kim_check_fitted_nodes(fit)
   .kim_check_exact_p(length(fit$vars))
   rows <- list()
   sp <- .kim_spectral(.kim_transition(fit$J, fit$h)$P)

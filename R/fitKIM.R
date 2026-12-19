@@ -5,6 +5,8 @@
 #   For symptom i of person k at measurement t:
 #     P(s_ik(t+1) = 1 | s_k(t)) = sigma( h_i + a_ki + sum_j J_ij * s_jk(t) )
 #   where a_ki is the person baseline (deviation from the typical person).
+#   With mean adjustment, the baseline also contains the fixed contribution
+#   of the person's lagged predictor means. These stay fixed during simulation.
 #
 # `between_person` chooses how a_ki is handled. Only two options are offered:
 #   "re"  : random intercept a_ki ~ N(0, tau_i^2) (lme4::glmer). Default.
@@ -48,8 +50,8 @@
 #                   selected)
 #   screen_threshold : the |z| cut-off (Bonferroni) or the nominal level (FDR,
 #                    uncorrected)
-#   person_shifts : n_persons x p matrix with a_ki. Zero when screen leaves no
-#                   cell for a node.
+#   person_shifts : n_persons x p matrix with centered baseline deviations,
+#                   including the person-mean contribution if requested.
 #   person_sd     : length-p vector of per-node SD of a_ki.
 # The (J, h + person_shifts) combination defines the population generative
 # model used for *population-average* (marginal) intervention simulation.
@@ -135,30 +137,54 @@
 # Internal helper: fit ONE node of the multilevel transition model
 # -----------------------------------------------------------------------------
 # `keep` is the logical p-vector saying which lagged predictors enter this node's
-# regression. Returns NULL when the fit fails so the caller can fall back.
+# regression. Keep user labels separate from the formula's variable names.
 .kim_fit_node <- function(y, Xlag, person, pids, keep, between_person,
-                          slope_structure, control) {
-  if (!any(keep)) return(NULL)
+                          slope_structure, control, mean_terms = NULL, outcome = "node") {
   Xs  <- Xlag[, keep, drop = FALSE]
   nms <- sub("^lag_", "", colnames(Xs))
+  if (length(nms)) colnames(Xs) <- make.names(colnames(Xs), unique = TRUE)
   gd  <- data.frame(y = y, Xs, person = factor(person))
   rhs <- colnames(Xs)
-  form <- if (between_person == "re") {
-    stats::as.formula(sprintf("y ~ %s + (1 | person)", paste(rhs, collapse = " + ")))
+  # Person means are adjustment covariates in both passes, even when the
+  # corresponding lagged edge is absent. Only lagged states get random slopes.
+  fixed <- rhs
+  if (!is.null(mean_terms)) {
+    gd <- cbind(gd, mean_terms)
+    fixed <- c(colnames(mean_terms), rhs)
+  }
+  if (!length(fixed)) fixed <- "1"
+  form <- if (between_person == "re" || !length(rhs)) {
+    stats::as.formula(sprintf("y ~ %s + (1 | person)", paste(fixed, collapse = " + ")))
   } else {
     op <- if (slope_structure == "full") "|" else "||"
     stats::as.formula(sprintf("y ~ %s + (1 + %s %s person)",
-                              paste(rhs, collapse = " + "),
+                              paste(fixed, collapse = " + "),
                               paste(rhs, collapse = " + "), op))
   }
+  # Never allow a failed node to become a row of zero coefficients.
   fit <- tryCatch(lme4::glmer(form, data = gd, family = stats::binomial,
                               control = control),
-                  error = function(e) NULL)
-  if (is.null(fit)) return(NULL)
+                  error = function(e) stop("Node '", outcome, "' failed: ",
+                    conditionMessage(e), call. = FALSE))
+  conv <- fit@optinfo$conv
+  codes <- unlist(c(conv$opt, conv$lme4$code), use.names = FALSE)
+  if (anyNA(codes) || any(codes != 0))
+    stop("Node '", outcome, "' did not converge. Inspect the lme4 diagnostics.",
+         call. = FALSE)
   co <- summary(fit)$coefficients
+  missing_lags <- nms[!rhs %in% rownames(co)]
+  if (length(missing_lags))
+    stop("Lag coefficients cannot be identified for node '", outcome, "': ",
+         paste(missing_lags, collapse = ", "),
+         ". Check predictor variation and collinearity.", call. = FALSE)
+  if (any(!is.finite(co[,1L])) || any(!is.finite(co[rhs,2L])) || any(co[rhs,2L] <= 0))
+    stop("Invalid coefficient or lag standard error for node '", outcome, "'.",
+         call. = FALSE)
   re <- lme4::ranef(fit)$person
   re <- re[match(pids, rownames(re)), , drop = FALSE]
-  list(fit = fit, co = co, re = re, nms = nms,
+  if (any(!is.finite(as.matrix(re))))
+    stop("Invalid participant effects for node '", outcome, "'.", call. = FALSE)
+  list(fit = fit, co = co, re = re, nms = nms, terms = rhs,
        singular = if (between_person == "res") lme4::isSingular(fit) else FALSE)
 }
 
@@ -179,6 +205,12 @@
 #' kept only if it is distinguishable from zero, and the kept cells are then
 #' refitted without a penalty. See `screen`.
 #'
+#' A failed node model, a convergence error or a non-identifiable lag
+#' coefficient stops fitting. Remove constant or redundant predictors, or
+#' revise the design, before interpreting a network. Random-effect boundary
+#' fits are flagged separately. Legacy fits with failed nodes must be refitted
+#' before intervention analysis.
+#'
 #' @param data Long-format data frame, one row per EMA measurement.
 #' @param vars Character vector of binary (0/1) symptom variable names.
 #' @param id Character, subject ID column. Default `"id"`.
@@ -193,6 +225,23 @@
 #'   `"re"` gives each person a random intercept per node (partial pooling).
 #'   `"res"` adds random slopes, so each person also has their own transition
 #'   matrix; see `slope_structure`.
+#' @param person_mean_adjustment Logical. Default FALSE reproduces the original
+#'   temporal model. TRUE adds each participant's means of all lagged binary
+#'   predictors as fixed covariates in both estimation stages. Means use only
+#'   the predictor rows of retained pairs. They are never screened or used as
+#'   random slopes. This option is independent of `estimate_between`.
+#'   Mean covariates are standardized over retained pairs for numerical
+#'   stability. Returned coefficients and intercepts use the original scale.
+#'   A failed fit or convergence error stops the adjusted analysis before
+#'   unreliable estimates can be used for screening or simulation.
+#'
+#'   With adjustment the linear predictor for person k is
+#'   `a + u[k] + G mean_x[k, ] + J[k] x` (matrix products). The observed
+#'   lagged means are held fixed throughout all simulated conditions. For
+#'   common slopes, the equivalent regression on deviations and means has
+#'   coefficients J and J + G, respectively. G is a contextual coefficient
+#'   matrix, distinct from the descriptive between-person network.
+#'   The adjustment does not model residual contemporaneous associations.
 #' @param slope_structure Only used when `between_person = "res"`. `"auto"`
 #'   (default) mirrors the default rule of `mlVAR` for multilevel temporal
 #'   networks: `"full"` (the complete slope covariance matrix) for fewer than six
@@ -216,6 +265,8 @@
 #'   cell is fixed at zero. The diagonal is not treated specially, so callers
 #'   who want to retain self-persistence must set it to `TRUE`. Intended for
 #'   simulation studies that compare screening rules on a common support.
+#'   Labeled axes are matched to the node names independently. Unlabeled
+#'   axes use the order in `vars`. Missing entries are invalid.
 #'   `NULL` (default) uses `screen`.
 #' @param fdr_q Benjamini-Hochberg level for `screen = "fdr"`. Default `0.10`.
 #' @param alpha Level for `screen = "bonferroni"` (family-wise, corrected over
@@ -255,6 +306,16 @@
 #'   for `"bonferroni"`, the nominal level for `"fdr"`/`"uncorrected"`, and
 #'   `NA` otherwise), `person_shifts`, `person_sd`, `between_network`, spectral
 #'   diagnostics, and call metadata.
+#'
+#'   `person_mean_adjustment` is also saved in `settings` for bootstrap refits.
+#'   When TRUE, `lag_person_means` contains one row per participant in
+#'   `person_ids` order. `person_mean_coefficients` stores G (outcomes by
+#'   predictors), `fixed_intercept` stores a and `random_intercepts` stores
+#'   u. Aliased mean terms are NA and make no additional contribution.
+#'   `h` is the equal-person mean of the effective intercepts and
+#'   `person_shifts` contains their centered deviations. `person_sd` then
+#'   describes these combined deviations. To compare models at the same
+#'   logit shift, supply the main model's `delta` to `runKIMNIRA`.
 #'
 #'   For `between_person = "res"` it additionally carries `person_J`
 #'   (`n_persons x p x p`, person k's transition matrix, whose mean over persons
@@ -299,8 +360,12 @@ fitKIM <- function(data,
                    allow_overnight  = FALSE,
                    time_unit        = "auto",
                    beeps_per_day    = NULL,
-                   support          = NULL) {
+                   support          = NULL,
+                   person_mean_adjustment = FALSE) {
 
+  if (!is.logical(person_mean_adjustment) || length(person_mean_adjustment) != 1L ||
+      is.na(person_mean_adjustment))
+    stop("`person_mean_adjustment` must be TRUE or FALSE.")
   between_person  <- match.arg(between_person)
   slope_structure <- match.arg(slope_structure)
   # "significance" was the pre-0.4.1 name for Bonferroni screening. Normalise
@@ -323,13 +388,17 @@ fitKIM <- function(data,
          "' requires package 'lme4': install.packages('lme4')")
 
   if (!is.data.frame(data)) stop("`data` must be a data.frame.")
+  if (!is.character(vars) || anyNA(vars) || any(!nzchar(vars)) ||
+      anyDuplicated(vars) || length(vars) < 2L)
+    stop("Use at least two distinct, nonempty node names.")
+  if (anyDuplicated(names(data)[names(data) %in% c(vars,id,time,dayvar,beepvar,consec)]))
+    stop("Selected data columns must have unique names.")
   miss <- setdiff(c(vars, id, time), names(data))
   if (length(miss) > 0) stop("Columns missing from data: ", paste(miss, collapse = ", "))
   non_binary <- vars[!vapply(vars, function(v)
     all(stats::na.omit(unique(data[[v]])) %in% c(0, 1)), logical(1))]
   if (length(non_binary) > 0) stop("Non-binary variables: ", paste(non_binary, collapse = ", "))
   n_vars <- length(vars)
-  if (n_vars < 2 || anyDuplicated(vars)) stop("Use at least two distinct node variables.")
 
   # Optional externally supplied support. Captured before Section 3 assigns
   # the internal `support` variable, so `support = NULL` keeps the old path.
@@ -338,14 +407,12 @@ fitKIM <- function(data,
     if (!is.matrix(support_ext) || !is.logical(support_ext) ||
         !identical(dim(support_ext), c(n_vars, n_vars)))
       stop("`support` must be a p x p logical matrix.")
-    if (is.null(rownames(support_ext)) || is.null(colnames(support_ext))) {
-      dimnames(support_ext) <- list(vars, vars)
-    } else {
-      if (!all(vars %in% rownames(support_ext)) ||
-          !all(vars %in% colnames(support_ext)))
-        stop("`support` row/column names must match `vars`.")
-      support_ext <- support_ext[vars, vars, drop = FALSE]
-    }
+    if (anyNA(support_ext)) stop("`support` must not contain NA.")
+    if (is.null(rownames(support_ext))) rownames(support_ext) <- vars
+    if (is.null(colnames(support_ext))) colnames(support_ext) <- vars
+    if (!setequal(rownames(support_ext), vars) || !setequal(colnames(support_ext), vars))
+      stop("`support` row/column names must match `vars`.")
+    support_ext <- support_ext[vars, vars, drop = FALSE]
     storage.mode(support_ext) <- "logical"
   }
 
@@ -420,6 +487,25 @@ fitKIM <- function(data,
   colnames(X_lag) <- paste0("lag_", vars)
   pids_clean <- sort(unique(person_id_pool))
   n_p <- length(pids_clean)
+  mean_terms <- NULL
+  if (person_mean_adjustment) {
+    # Use precisely the same lag pairs and participant order as the GLMM.
+    # In a twice-daily design without overnight lags these are morning means.
+    k <- match(person_id_pool, pids_clean)
+    lag_means <- rowsum(X_lag, k, reorder = TRUE) / tabulate(k, nbins = n_p)
+    dimnames(lag_means) <- list(pids_clean, vars)
+    mean_terms <- lag_means[k, , drop = FALSE]
+    rownames(mean_terms) <- NULL
+    colnames(mean_terms) <- paste0("pm_", seq_len(n_vars))
+    # Standardize only the nuisance covariates. A constant mean is aliased
+    # with the intercept, so leave its centered column at zero for lme4.
+    mean_center <- colMeans(mean_terms)
+    mean_scale <- apply(mean_terms, 2L, stats::sd)
+    mean_scale[mean_scale == 0] <- 1
+    mean_terms <- scale(mean_terms, center = mean_center, scale = mean_scale)
+    G <- matrix(NA_real_, n_vars, n_vars, dimnames = list(vars, vars))
+    if (verbose) message("  Adjusting for person means of all retained lagged predictors.")
+  }
   ctrl <- lme4::glmerControl(optimizer = "bobyqa")
   eps <- 0.01
 
@@ -430,7 +516,7 @@ fitKIM <- function(data,
   # and when nothing is screened out it is also the reported estimate. When an
   # external `support` is supplied there is nothing to screen, so pass 1 is
   # skipped entirely; Section 4 then refits only the requested cells (and uses
-  # an intercept-only model for an empty row).
+  # a baseline-only model, including any mean terms, for an empty row).
   beta1 <- matrix(NA_real_, n_vars, n_vars, dimnames = list(vars, vars))
   se1   <- beta1
   pass1 <- vector("list", n_vars)
@@ -446,12 +532,11 @@ fitKIM <- function(data,
       if (var(y_i) < 1e-10) { node_zero_var <- c(node_zero_var, vars[i]); next }
       if (verbose) message("  [fit] node ", i, "/", n_vars, ": ", vars[i])
       f1 <- .kim_fit_node(y_i, X_lag, person_id_pool, pids_clean, all_keep,
-                          between_person, slope_structure, ctrl)
-      if (is.null(f1)) { node_fit_failed <- c(node_fit_failed, vars[i]); next }
+                          between_person, slope_structure, ctrl, mean_terms, vars[i])
       pass1[[i]] <- f1
       co <- f1$co
-      beta1[i, f1$nms] <- co[paste0("lag_", f1$nms), 1L]
-      se1[i, f1$nms]   <- co[paste0("lag_", f1$nms), 2L]
+      beta1[i, f1$nms] <- co[f1$terms, 1L]
+      se1[i, f1$nms]   <- co[f1$terms, 2L]
     }
   } else {
     # No pass-1 model is needed for an external support; only the constant-
@@ -545,6 +630,10 @@ fitKIM <- function(data,
   J_mat  <- matrix(0, n_vars, n_vars, dimnames = list(vars, vars))
   h_vec  <- setNames(numeric(n_vars), vars)
   person_shifts <- matrix(0, n_p, n_vars, dimnames = list(pids_clean, vars))
+  if (person_mean_adjustment) {
+    fixed_intercept <- h_vec
+    random_intercepts <- person_shifts
+  }
   person_sd <- setNames(numeric(n_vars), vars)
   person_J <- if (between_person == "res")
     array(0, c(n_p, n_vars, n_vars), dimnames = list(pids_clean, vars, vars)) else NULL
@@ -560,55 +649,35 @@ fitKIM <- function(data,
     if (var(y_i) < 1e-10) {
       if (!vars[i] %in% node_zero_var) node_zero_var <- c(node_zero_var, vars[i])
       p_m <- mean(y_i); p_m <- max(min(p_m, 1 - eps), eps)
-      h_vec[i] <- log(p_m / (1 - p_m)); next
-    }
-    keep <- support[i, ]
-    if (!any(keep)) {                     # screened out entirely
-      if (!is.null(support_ext)) {
-        # External support: fit the intercept-only multilevel model so that h
-        # and the person shifts stay on the same scale as the other nodes.
-        d0 <- tryCatch(
-          lme4::glmer(y ~ 1 + (1 | person),
-                      data = data.frame(y = y_i, person = factor(person_id_pool)),
-                      family = stats::binomial, control = ctrl),
-          error = function(e) NULL)
-        if (!is.null(d0)) {
-          u0 <- lme4::ranef(d0)$person
-          u0 <- u0[match(pids_clean, rownames(u0)), 1]
-          u0[is.na(u0)] <- 0
-          h_vec[i] <- unname(lme4::fixef(d0)["(Intercept)"]) + mean(u0)
-          person_shifts[, i] <- u0 - mean(u0)
-          person_sd[i] <- stats::sd(u0)
-        } else {
-          p_m <- mean(y_i); p_m <- max(min(p_m, 1 - eps), eps)
-          h_vec[i] <- log(p_m / (1 - p_m))
-        }
-        next
-      }
-      f1 <- pass1[[i]]
-      if (is.null(f1)) next
-      u1 <- f1$re[, 1L]
-      h_vec[i] <- f1$co["(Intercept)", 1L] + mean(u1)
-      person_shifts[, i] <- u1 - mean(u1)
-      person_sd[i] <- stats::sd(u1)
+      h_vec[i] <- log(p_m / (1 - p_m))
+      if (person_mean_adjustment) fixed_intercept[i] <- h_vec[i]
       next
     }
+    keep <- support[i, ]
     # reuse the pass-1 fit when the screen kept everything
     fit_obj <- if (all(keep) && !is.null(pass1[[i]])) pass1[[i]] else {
       if (verbose) message("  [refit] node ", i, "/", n_vars, ": ", vars[i])
       .kim_fit_node(y_i, X_lag, person_id_pool, pids_clean, keep,
-                    between_person, slope_structure, ctrl)
-    }
-    if (is.null(fit_obj)) {
-      if (!vars[i] %in% node_fit_failed) node_fit_failed <- c(node_fit_failed, vars[i])
-      next
+                    between_person, slope_structure, ctrl, mean_terms, vars[i])
     }
     fe  <- lme4::fixef(fit_obj$fit)
     re  <- fit_obj$re
     nms <- fit_obj$nms
     h_vec[i] <- fe["(Intercept)"]
-    J_vec <- stats::setNames(as.numeric(fe[paste0("lag_", nms)]), nms)
-    J_vec[!is.finite(J_vec)] <- 0
+    if (person_mean_adjustment) {
+      G[i, ] <- fe[colnames(mean_terms)] / mean_scale
+      fixed_intercept[i] <- h_vec[i] - sum(G[i, ] * mean_center, na.rm = TRUE)
+      random_intercepts[, i] <- re[, 1L]
+      # Mean-adjusted baselines are centered together after the loop.
+    } else {
+      u <- re[, 1L]
+      h_vec[i] <- h_vec[i] + mean(u)
+      person_shifts[, i] <- u - mean(u)
+      person_sd[i] <- stats::sd(u)
+    }
+    # External support can leave a baseline-only regression, with or without means.
+    if (!length(nms)) next
+    J_vec <- stats::setNames(as.numeric(fe[fit_obj$terms]), nms)
 
     if (between_person == "res") {
       if (fit_obj$singular) {
@@ -619,13 +688,8 @@ fitKIM <- function(data,
                   "slopes are not identified by the data; see $slope_singular and ",
                   "consider slope_structure = 'diag'.", call. = FALSE)
       }
-      u  <- re[, 1L]
-      h_vec[i] <- h_vec[i] + mean(u)
-      person_shifts[, i] <- u - mean(u)
-      person_sd[i] <- stats::sd(u)
       vc <- as.data.frame(lme4::VarCorr(fit_obj$fit))
-      slope_varcorr[[i]] <- vc
-      want <- paste0("lag_", nms)
+      want <- fit_obj$terms
       if (all(want %in% colnames(re))) {
         dev <- as.matrix(re[, want, drop = FALSE]); colnames(dev) <- nms
         # Centre exactly as the random intercept is centred, so the reported J is
@@ -640,14 +704,15 @@ fitKIM <- function(data,
           if (length(hit) == 1L) slope_sd_est[i, nms[j]] <- hit
         }
       } else {
-        warning("Node '", vars[i], "': could not map random-slope columns; ",
-                "person_J for this node falls back to the common J.", call. = FALSE)
+        stop("Cannot map random slopes to predictors for node '", vars[i], "'.",
+             call. = FALSE)
       }
-    } else {
-      u <- re[, 1L]
-      h_vec[i] <- h_vec[i] + mean(u)
-      person_shifts[, i] <- u - mean(u)
-      person_sd[i] <- stats::sd(u)
+      for (field in c("var1", "var2")) {
+        ix <- match(vc[[field]], want)
+        mapped <- !is.na(ix)
+        if (any(mapped)) vc[[field]][mapped] <- paste0("lag_", nms[ix[mapped]])
+      }
+      slope_varcorr[[i]] <- vc
     }
     J_mat[i, nms] <- J_vec
   }
@@ -662,8 +727,6 @@ fitKIM <- function(data,
     if (length(node_zero_var) > 0L)
       message("  Zero-variance nodes: ", paste(node_zero_var, collapse = ", "),
               " (intercept = marginal logit, edges = 0).")
-    if (length(node_fit_failed) > 0L)
-      message("  Nodes whose multilevel fit failed: ", paste(node_fit_failed, collapse = ", "))
     if (!is.null(person_J)) {
       message("  Person-specific transition matrices: ", n_p, " x ", n_vars, " x ",
               n_vars, ". Use $person_J.")
@@ -677,6 +740,17 @@ fitKIM <- function(data,
   }
 
   # ==========================================================================
+  # Fold the time-invariant mean contribution into each person's baseline.
+  # This preserves the raw 0/1 state space for the exact and MC engines.
+  if (person_mean_adjustment) {
+    effective <- sweep(random_intercepts, 2L, fixed_intercept, "+")
+    contribution <- lag_means %*% t(replace(G, is.na(G), 0))
+    effective <- effective + contribution
+    h_vec <- colMeans(effective)
+    person_shifts <- sweep(effective, 2L, h_vec, "-")
+    person_sd <- apply(person_shifts, 2L, stats::sd)
+  }
+
   # Section 5: spectral diagnostics (weighted Jacobian)
   # ==========================================================================
   # Linearised (heuristic) contraction rate of the mean-field map
@@ -770,6 +844,14 @@ fitKIM <- function(data,
     max_time_gap          = max_time_gap,
     call                  = match.call()
   )
+  result$person_mean_adjustment <- person_mean_adjustment
+  if (person_mean_adjustment) {
+    result$lag_person_means <- lag_means
+    result$person_mean_coefficients <- G
+    result$fixed_intercept <- fixed_intercept
+    result$random_intercepts <- random_intercepts
+    result$estimation_method <- paste0(result$estimation_method, " with lagged person means")
+  }
   class(result) <- "dynaNIRA_kim"
   result$settings <- list(vars = vars, id = id, time = time, lags = lags,
     between_person = between_person, screen = screen_used, fdr_q = fdr_q, alpha = alpha,
@@ -778,6 +860,7 @@ fitKIM <- function(data,
     estimate_between = estimate_between, slope_structure = slope_structure,
     slope_warn_singular = slope_warn_singular, min_time_gap = min_time_gap,
     consec = consec, dayvar = dayvar, beepvar = beepvar,
+    person_mean_adjustment = person_mean_adjustment,
     allow_overnight = allow_overnight, time_unit = time_unit,
     beeps_per_day = beeps_per_day)
   if (verbose) message("fitKIM complete (between_person = ", between_person,

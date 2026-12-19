@@ -625,7 +625,7 @@ step_axis_label <- "Transitions since onset"
   }))
   axis_bounds$node_label <- factor(axis_bounds$node_label, levels = lvls)
 
-  # 三条线：基线（灰虚线）、非靶点干预（红实线）、靶点干预（蓝实线）。
+  # Baseline in dashed gray, non-target interventions in red, target in blue.
   df$line_type <- ifelse(df$condition == "Baseline", "Baseline",
                          ifelse(df$node == target_name, "Target", "Intervention"))
   df$line_type <- factor(df$line_type,
@@ -680,9 +680,9 @@ step_axis_label <- "Transitions since onset"
 
   # Y-axis label reflects actual intervention direction
   y_label <- if (intervention_type == "alleviating") {
-    "\u0394P (Intervention \u2212 Baseline) | Negative = alleviating"
+    "Change in probability (intervention - baseline) | Negative = alleviating"
   } else {
-    "\u0394P (Intervention \u2212 Baseline) | Positive = aggravating"
+    "Change in probability (intervention - baseline) | Positive = aggravating"
   }
 
   gg <- ggplot2::ggplot(df, ggplot2::aes(x = .data$step, y = .data$diff,

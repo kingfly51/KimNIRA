@@ -81,7 +81,7 @@
 #' ranking changes.
 #'
 #' @param fit A `"dynaNIRA_kim"` fit.
-#' @param deltas Signed logit doses (same sign as the intervention direction).
+#' @param deltas Distinct signed logit doses (same sign as the intervention direction).
 #'   Default: 0.25, 0.5, 1, 1.5, 2 and 3 logits.
 #' @param target_dp Optional probability changes for equal-probability doses, e.g.
 #'   `c(0.05, 0.10)`. Each node then receives its own logit dose such that its
@@ -107,7 +107,31 @@ kimDoseResponse <- function(fit, deltas = NULL, target_dp = NULL,
   if (!inherits(fit, "dynaNIRA_kim")) stop("fit must come from fitKIM().")
   sgn <- if (intervention_type == "alleviating") -1 else 1
   if (is.null(deltas)) deltas <- sgn * c(0.25, 0.5, 1, 1.5, 2, 3)
-  if (any(sign(deltas) != sgn)) stop("All deltas must have the sign of the intervention direction.")
+  if (!is.numeric(deltas) || any(!is.finite(deltas)) || any(sign(deltas) != sgn))
+    stop("All deltas must be finite with the sign of the intervention direction.")
+  if (!is.null(target_dp) && (!is.numeric(target_dp) || any(!is.finite(target_dp)) ||
+      any(target_dp <= 0 | target_dp >= 1)))
+    stop("Every target_dp must be a finite probability change in (0, 1).")
+  if (!length(deltas) && !length(target_dp)) stop("Supply at least one dose.")
+  if (anyDuplicated(deltas) || anyDuplicated(target_dp))
+    stop("Use distinct doses within each dose scale.")
+  # Preserve conventional labels where possible, but never key runs by a
+  # rounded string that can silently replace another requested dose.
+  dose_text <- function(x, fmt) {
+    if (!length(x)) return(character())
+    labels <- sprintf(fmt, x)
+    if (anyDuplicated(labels) || any(as.numeric(labels) != x)) {
+      labels <- sprintf("%.15g", x)
+      if (anyDuplicated(labels)) labels <- sprintf("%.17g", x)
+    }
+    labels
+  }
+  logit_names <- dose_text(deltas, "%+.2f")
+  prob_names <- dose_text(target_dp, "%.3f")
+  run_one <- function(..., verbose = FALSE, trajectory = FALSE, diagnose = FALSE) {
+    runKIMNIRA(fit, intervention_type = intervention_type, method = method,
+               verbose = verbose, trajectory = trajectory, diagnose = diagnose, ...)
+  }
   runs <- list(); rows <- list()
   add <- function(label, scale, r) {
     s <- r$summary
@@ -116,16 +140,14 @@ kimDoseResponse <- function(fit, deltas = NULL, target_dp = NULL,
       logit_delta = unname(r$delta[s$node]), stringsAsFactors = FALSE)
     runs[[label]] <<- r
   }
-  for (d in deltas) add(sprintf("logit %+.2f", d), "logit",
-    runKIMNIRA(fit, intervention_type = intervention_type, method = method,
-               delta = d, verbose = FALSE, trajectory = FALSE, diagnose = FALSE, ...))
-  for (dp in target_dp) add(sprintf("prob %.3f (%s)", dp, calibrate_on), "probability",
-    runKIMNIRA(fit, intervention_type = intervention_type, method = method,
-               dose_scale = "probability", target_dp = dp, calibrate_on = calibrate_on,
-               verbose = FALSE, trajectory = FALSE, diagnose = FALSE, ...))
+  for (i in seq_along(deltas)) add(paste("logit", logit_names[i]), "logit",
+    run_one(delta = deltas[[i]], ...))
+  for (i in seq_along(target_dp)) add(sprintf("prob %s (%s)", prob_names[i], calibrate_on),
+    "probability", run_one(dose_scale = "probability", target_dp = target_dp[[i]],
+                           calibrate_on = calibrate_on, ...))
   eff <- do.call(rbind, rows); rownames(eff) <- NULL
   labels <- names(runs); vars <- fit$vars
-  R <- vapply(labels, function(l) { e <- eff[eff$dose == l, ]; e$benefit[match(vars, e$node)] },
+  R <- vapply(labels, function(l) { e <- eff[eff$dose == l, ]; e$rank[match(vars, e$node)] },
               numeric(length(vars)))
   tau <- matrix(NA_real_, length(labels), length(labels), dimnames = list(labels, labels))
   for (a in seq_along(labels)) for (b in seq_along(labels))
@@ -145,12 +167,13 @@ print.kim_dose_response <- function(x, ...) {
   cat("\n-- NIRA dose-response / intervention-scale sensitivity --\n")
   print(x$top1, row.names = FALSE)
   cat("Top-ranked target constant across all doses:", x$top1_constant, "\n")
+  pairs <- x$rank_agreement[lower.tri(x$rank_agreement)]
   cat("Minimum Kendall tau between any two rankings:",
-      round(min(x$rank_agreement, na.rm = TRUE), 3), "\n")
+      if (any(is.finite(pairs))) round(min(pairs, na.rm = TRUE), 3) else NA_real_, "\n")
   invisible(x)
 }
 
-#' Plot the dose-response of NIRA benefits
+#' Plot the ranks of NIRA benefits by dose
 #' @param x A `"kim_dose_response"` object.
 #' @return A ggplot object (logit doses on the x axis; equal-probability doses,
 #'   if any, are shown as a separate facet of ranks).
@@ -159,12 +182,26 @@ kimPlotDoseResponse <- function(x) {
   if (!inherits(x, "kim_dose_response")) stop("x must come from kimDoseResponse().")
   if (!requireNamespace("ggplot2", quietly = TRUE)) stop("Package 'ggplot2' is required.")
   e <- x$effects
-  e$x <- ifelse(e$scale == "logit", abs(e$logit_delta), NA_real_)
-  lg <- e[e$scale == "logit", , drop = FALSE]
-  ggplot2::ggplot(lg, ggplot2::aes(x = .data$x, y = .data$rank, colour = .data$node)) +
-    ggplot2::geom_line(linewidth = 0.9) + ggplot2::geom_point(size = 2) +
-    ggplot2::scale_y_reverse(breaks = seq_len(length(unique(lg$node)))) +
-    ggplot2::labs(x = "|delta| (logit units)", y = "Rank (1 = largest benefit)", colour = NULL) +
+  e$x <- abs(e$logit_delta)
+  prob <- e$scale == "probability"
+  if (any(prob)) {
+    # A calibrated logit shift differs by target. The shared dose is target_dp.
+    doses <- unique(e$dose[prob])
+    dp <- vapply(doses, function(d) x$runs[[d]]$params$target_dp, numeric(1))
+    e$x[prob] <- dp[match(e$dose[prob], doses)]
+  }
+  e$unit <- factor(e$scale, levels = c("logit", "probability"),
+                   labels = c("Logit shift", "Target probability change"))
+  draw_line <- stats::ave(e$x, e$unit, e$node, FUN = length) > 1L
+  g <- ggplot2::ggplot(e, ggplot2::aes(x = .data$x, y = .data$rank, colour = .data$node))
+  if (any(draw_line))
+    g <- g + ggplot2::geom_line(data = e[draw_line, , drop = FALSE], linewidth = 0.9)
+  if (any(prob))
+    g <- g + ggplot2::facet_wrap(~unit, scales = "free_x")
+  g + ggplot2::geom_point(size = 2) +
+    ggplot2::scale_y_reverse(breaks = seq_len(length(unique(e$node)))) +
+    ggplot2::labs(x = if (any(prob)) "Absolute dose" else "|delta| (logit units)",
+                  y = "Rank (1 = largest benefit)", colour = NULL) +
     ggplot2::theme_minimal(base_size = 12) +
     ggplot2::theme(legend.position = "bottom", panel.grid.minor = ggplot2::element_blank())
 }
@@ -200,7 +237,9 @@ kimPlotDoseResponse <- function(x) {
 #' fitted network an effect depends on, not causal mediation estimates.
 #'
 #' @param x A `"kim_nira_result"` (its fit and dose are used) or a fit.
-#' @param delta Dose (scalar or per node) when `x` is a fit.
+#' @param delta Dose (scalar or per node) when `x` is a fit. An explicit
+#'   dose overrides the dose from a result. Use nonzero doses of the same
+#'   sign for all active targets. Zero doses are allowed.
 #' @param timing Compute the half-effect time.
 #' @param horizon Maximum number of transitions for the half-effect time.
 #' @return A data frame with one row per target, ordered by the full effect, and
@@ -208,17 +247,21 @@ kimPlotDoseResponse <- function(x) {
 #'   out-strength / out-EI).
 #' @export
 kimPathwayDecomposition <- function(x, delta = NULL, timing = TRUE, horizon = 50L) {
+  calibrated <- inherits(x, "kim_nira_result") && is.null(delta) &&
+    identical(x$params$dose_scale, "probability") &&
+    identical(x$params$calibrate_on, "stationary")
   if (inherits(x, "kim_nira_result")) {
     fit <- x$kim_fit; if (is.null(delta)) delta <- x$delta
-    type <- x$params$intervention_type
   } else if (inherits(x, "dynaNIRA_kim")) {
-    fit <- x; type <- if (!is.null(delta) && all(delta < 0)) "alleviating" else "aggravating"
+    fit <- x
   } else stop("x must be a runKIMNIRA() result or a fitKIM() fit.")
   if (is.null(delta)) stop("Supply delta.")
   vars <- fit$vars; p <- length(vars)
   .kim_check_exact_p(p)
   delta <- .kim_expand_delta(delta, vars)
-  sgn <- if (type == "alleviating") -1 else 1
+  if (any(delta < 0) && any(delta > 0))
+    stop("Use a common intervention direction for pathway comparisons.")
+  sgn <- if (any(delta < 0)) -1 else 1
   mu <- function(j, d, Jfun) mean(.kim_pop_marginals(fit, j, d, Jfun))
   effect_under <- function(j, Jfun) mu(j, delta[j], Jfun) - mu(NULL, 0, Jfun)
 
@@ -250,12 +293,12 @@ kimPathwayDecomposition <- function(x, delta = NULL, timing = TRUE, horizon = 50
       if (length(hit)) as.integer(hit[1] - 1L) else NA_integer_
     }, integer(1))
   }
-  out$rank_nira <- rank(-out$benefit, ties.method = "min")
+  out$rank_nira <- .kim_benefit_rank(out$benefit, calibrated)
   out$rank_out_strength <- rank(-out$out_strength, ties.method = "min")
   out <- out[order(out$rank_nira), , drop = FALSE]; rownames(out) <- NULL
   attr(out, "rank_correlation") <- c(
-    out_strength = suppressWarnings(stats::cor(out$benefit, out$out_strength, method = "kendall")),
-    out_ei = suppressWarnings(stats::cor(out$benefit, out$out_ei, method = "kendall")))
+    out_strength = suppressWarnings(stats::cor(-out$rank_nira, out$out_strength, method = "kendall")),
+    out_ei = suppressWarnings(stats::cor(-out$rank_nira, out$out_ei, method = "kendall")))
   attr(out, "note") <- paste("Knock-out contrasts are model-based sensitivity analyses;",
     "they are not additive and are not causal mediation effects.")
   out

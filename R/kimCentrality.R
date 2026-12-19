@@ -382,14 +382,14 @@ kimCentrality <- function(fit,
 
   ggplot2::ggplot(long, ggplot2::aes(x = .data$Value, y = .data$Node_panel)) +
     ggplot2::geom_line(
-      ggplot2::aes(group = .data$Index),   # 每个面板内一条折线，沿 Node 顺序连
+      ggplot2::aes(group = .data$Index),   # Connect nodes in order within each panel.
       colour    = "grey75",
       linewidth = 0.4
     ) +
     ggplot2::geom_point(size = 2.5, colour = "#2A9D8F") +
     ggplot2::facet_wrap(~ Index, nrow = 1, scales = "free_y") +
     ggplot2::scale_y_discrete(
-      labels = function(lv) sub("___.*$", "", lv)   # 剥掉 "___Index" 后缀再显示
+      labels = function(lv) sub("___.*$", "", lv)   # Hide the internal index suffix.
     ) +
     ggplot2::labs(
       title = "Between-Subject Network Centrality (z-scores)",

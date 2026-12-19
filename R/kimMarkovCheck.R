@@ -14,7 +14,26 @@
     abs(position[val] - position[i]) <= gap), logical(1))]
 }
 
-# Training and held-out designs: lagged states plus optional context columns.
+# Calculate all lag-specific person means once per outer fold. The supplied
+# training rows already exclude the validation block and its embargo. As in
+# fitKIM(), scale the repeated means over rows, not over unique participants.
+.kim_order_mean_terms <- function(x, person, train) {
+  ids <- unique(person[train])
+  k <- match(person[train], ids)
+  mu <- rowsum(x[train, , drop = FALSE], k, reorder = FALSE) /
+    tabulate(k, nbins = length(ids))
+  repeated <- mu[k, , drop = FALSE]
+  spread <- apply(repeated, 2L, stats::sd)
+  spread[spread == 0] <- 1
+  mu <- scale(mu, center = colMeans(repeated), scale = spread)
+  # Unknown validation IDs stay missing. The prediction step reports those
+  # folds as failed instead of substituting full-data or population means.
+  out <- mu[match(person, ids), , drop = FALSE]
+  dimnames(out) <- NULL
+  out
+}
+
+# Raw lag columns come first. Only those columns can enter the random slopes.
 .kim_order_design <- function(x, person, train, test, method, context) {
   list(train = cbind(x[train, , drop = FALSE], context[train, , drop = FALSE]),
        test = cbind(x[test, , drop = FALSE], context[test, , drop = FALSE]))
@@ -124,15 +143,27 @@
 #'   10, a reporting safeguard rather than a power guarantee).
 #' @param context Optional column names for observed transition context, such as
 #'   morning/evening. Response-occasion values enter both models as fixed
-#'   effects. No context is inferred.
+#'   effects. Choose predictors available independently of the response.
+#'   The response nodes themselves cannot be used as context.
 #' @param seed Seed for resampling; restored on exit.
 #' @param verbose Print outer-fold progress.
 #'
-#' @details Time rules, min_obs, between_person, screen and slope_structure are
-#'   inherited from kim_fit. Only fitted persons are analysed. Both models use the
-#'   same eligible triplets and outer folds, and there is no penalty tuning: the
-#'   same random-effect structure is used, with additional random lag-2 slopes
-#'   for res. Outer validation estimates interpolation into held-out time blocks
+#' @details The diagnostic inherits the time rules, \code{min_obs},
+#'   \code{between_person}, \code{slope_structure} and
+#'   \code{person_mean_adjustment} from \code{kim_fit}. Both regressions use
+#'   all lagged predictors at the specified orders on the same eligible
+#'   triplets and folds. The main fit's edge screening is not repeated.
+#'
+#'   When \code{person_mean_adjustment = TRUE}, each fold computes a mean
+#'   for each participant, predictor and lag from its training triplets after
+#'   applying \code{cv_gap}. Training means and scaling parameters are reused
+#'   for validation. Both models include the same lag-1 means. The joint
+#'   model also includes lag-2 means. Mean terms and optional context are
+#'   fixed effects only. Random slopes in \code{"res"} apply to raw lagged
+#'   states. With FALSE or a legacy fit missing this setting, no means are
+#'   added. A participant without training observations cannot be predicted.
+#'
+#'   Outer validation estimates interpolation into held-out time blocks
 #'   within known persons, not strictly prospective forecasting or
 #'   generalisation to new persons.
 #'
@@ -160,6 +191,7 @@
 #' @return A kim_markov_check list with recommendation, overall and node score
 #'   tables, person-level gains, out-of-fold predictions, pairing audit, outer
 #'   split indices, fit issues and settings.
+#'   \code{settings$person_mean_adjustment} records the inherited option.
 #'   `issue_details` distinguishes singular, warning and error events, preserving
 #'   original messages. `fit_diagnostics` gives one row per node/model/outer fold,
 #'   with status, training/validation counts and valid-prediction counts.
@@ -172,6 +204,9 @@ kimMarkovCheck <- function(kim_fit, data, n_folds = 5L,
   if (!inherits(kim_fit, "dynaNIRA_kim") || is.null(kim_fit$settings))
     stop("kim_fit must be a fitKIM object with saved settings.")
   spec <- kim_fit$settings
+  if (length(intersect(context, spec$vars)))
+    stop("Response nodes cannot be used as same-occasion context predictors.")
+  adjust_means <- isTRUE(spec$person_mean_adjustment)
   if (!identical(as.integer(spec$lags), 1L)) stop("Fit a lag-1 main model before kimMarkovCheck.")
   for (value in list(n_folds, cv_gap, n_boot, min_persons))
     if (length(value) != 1L || !is.numeric(value) || !is.finite(value) || value != floor(value))
@@ -216,6 +251,14 @@ kimMarkovCheck <- function(kim_fit, data, n_folds = 5L,
     val <- which(folds == fold)
     tr <- .kim_order_train(seq_len(n), val, person, position, cv_gap)
     splits[[fold]] <- list(train = tr, validation = val)
+    fixed <- list(ctx, ctx)
+    # Folds with fewer than five rows follow the existing failure path in
+    # .kim_order_predict(). Never use validation observations to fill a gap.
+    if (adjust_means && length(tr) >= 5L) {
+      means <- .kim_order_mean_terms(x2, person, tr)
+      fixed <- list(cbind(ctx, means[, seq_len(p), drop = FALSE]),
+                    cbind(ctx, means))
+    }
     for (i in seq_len(p)) for (order in 1:2) {
       x <- if (order == 1L) x1 else x2
       label <- paste0("fold ", fold, ", node ", spec$vars[i], ", order ", order)
@@ -229,7 +272,7 @@ kimMarkovCheck <- function(kim_fit, data, n_folds = 5L,
           stringsAsFactors = FALSE)
       }
       ans <- tryCatch(withCallingHandlers({
-        .kim_order_predict(x, y[, i], person, tr, val, method, ctx,
+        .kim_order_predict(x, y[, i], person, tr, val, method, fixed[[order]],
           spec$slope_structure)
       }, warning = function(w) {
         record_issue(if (inherits(w, "kim_singular_fit")) "singular" else "warning", conditionMessage(w))
@@ -304,6 +347,7 @@ kimMarkovCheck <- function(kim_fit, data, n_folds = 5L,
     issue_details = issue_details, fit_diagnostics = fit_diagnostics,
     n_persons = length(ids), n_triplets = n, complete = complete,
     settings = list(main_model = spec, n_folds = n_folds,
+      person_mean_adjustment = adjust_means,
       cv_gap = cv_gap, practical_gain = practical_gain,
       n_boot = n_boot, conf_level = conf_level, min_persons = min_persons,
       context = context, seed = seed),
@@ -316,6 +360,8 @@ kimMarkovCheck <- function(kim_fit, data, n_folds = 5L,
 print.kim_markov_check <- function(x, ...) {
   cat("KIM lag-order predictive sensitivity\n", x$explanation, "\n", sep = "")
   cat("Persons:", x$n_persons, " Complete triplets:", x$n_triplets, "\n")
+  if (isTRUE(x$settings$person_mean_adjustment))
+    cat("Person-mean adjustment: training observations only, separately by lag.\n")
   print(x$overall, row.names = FALSE)
   cat("Practical gain threshold:", x$settings$practical_gain, "\n", x$uncertainty, "\n")
   if (!is.null(x$fit_diagnostics)) {

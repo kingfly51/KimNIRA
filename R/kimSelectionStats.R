@@ -35,15 +35,27 @@ kimSelectionStats <- function(fit, truth, off_diagonal_only = TRUE) {
   Jhat <- fit$J
   if (!identical(dim(truth), dim(Jhat)))
     stop("`truth` must be the same p x p shape as fit$J.")
-  vars <- fit$vars
-  if (!is.null(dimnames(truth)) && !is.null(dimnames(Jhat)) &&
-      !identical(dimnames(truth)[[1]], dimnames(Jhat)[[1]]))
-    truth <- truth[rownames(Jhat), colnames(Jhat), drop = FALSE]
+  # A matrix can have the same row ordering but a different column ordering.
+  # Align the two axes independently when both matrices label that axis.
+  align <- function(estimated, actual, n) {
+    if (is.null(estimated) || is.null(actual)) return(seq_len(n))
+    if (anyNA(estimated) || anyNA(actual) || anyDuplicated(estimated) ||
+        anyDuplicated(actual) || !setequal(estimated, actual))
+      stop("Node labels in truth and fit$J must match uniquely.")
+    match(estimated, actual)
+  }
+  truth <- truth[align(rownames(Jhat), rownames(truth), nrow(Jhat)),
+                 align(colnames(Jhat), colnames(truth), ncol(Jhat)), drop = FALSE]
+  # Subset before taking complements. Marking both diagonals FALSE would
+  # incorrectly add one true negative per node.
+  if (off_diagonal_only) {
+    off <- row(Jhat) != col(Jhat)
+    Jhat <- Jhat[off]
+    truth <- truth[off]
+  }
 
   S  <- (Jhat != 0)
   Tt <- (truth != 0)
-  off <- !diag(TRUE, nrow(S))
-  if (off_diagonal_only) { S <- S & off; Tt <- Tt & off }
 
   TP <- sum(S & Tt); FP <- sum(S & !Tt); FN <- sum(!S & Tt); TN <- sum(!S & !Tt)
   det <- S & Tt

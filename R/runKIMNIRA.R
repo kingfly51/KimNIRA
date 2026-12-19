@@ -56,6 +56,14 @@ kim_compute_delta <- function(h, intervention_sd = 2,
 #' @param vars Node names.
 #' @export
 kim_delta_prob_table <- function(h, delta, vars) {
+  if (!is.numeric(h) || length(h) != length(vars) || any(!is.finite(h)))
+    stop("Supply one finite baseline log odds per node.")
+  if (!is.null(names(h))) {
+    if (anyNA(names(h)) || anyDuplicated(names(h)) || !setequal(names(h), vars))
+      stop("Named h must name every node exactly once.")
+    h <- h[vars]
+  }
+  delta <- .kim_expand_delta(delta, vars)
   data.frame(
     node         = vars,
     h_original   = round(h, 6),
@@ -225,10 +233,12 @@ kim_trajectory <- function(init_states, J, h, n_steps,
 #' @param intervention_type `"alleviating"` (default) or `"aggravating"`.
 #' @param method Monte Carlo or dense exact finite-state calculation. The exact
 #'   engine is dense over `2^p` states, so its cost grows roughly as `2^(3p)` and
-#'   memory as `4^p`; it fails on the allocation rather than at a fixed node count.
+#'   memory as `4^p`. The default size limit is 12 nodes, controlled by
+#'   `options(KimNIRA.max_exact_p = 12L)`.
 #'   Use `"mc"` where that is not affordable.
 #' @param delta Fixed signed log-odds shift: one value for every target, or one
-#'   value per target (named or in node order). Prefer specifying it explicitly;
+#'   value per target. Supply an unnamed vector in node order or name every
+#'   node exactly once. A scalar applies to every target. Prefer specifying it explicitly;
 #'   the default `intervention_sd x SD(h)` depends on the spread of the fitted
 #'   intercepts and therefore changes with `between_person`.
 #' @param dose_scale `"logit"` (default): every target receives the same logit
@@ -306,6 +316,9 @@ kim_trajectory <- function(init_states, J, h, n_steps,
 #'   average. These are outcome-node decompositions, not path-specific causal
 #'   mediation effects. The total-effect ranking remains in `rank`;
 #'   `spillover_rank` ranks the effects after excluding the target node.
+#'   In exact calculations, benefits within 1e-12 of the leading value in a
+#'   tie group share its rank. The tolerance is 1e-9 for stationary
+#'   probability calibration. These tolerances affect numerical ranking only.
 #'
 #'   Two quantities are deliberately kept distinct. `$effects` estimates
 #'   `Delta_j_stat`, the change in the stationary mean of g(S) under a sustained
@@ -353,6 +366,7 @@ runKIMNIRA <- function(kim_fit,
 
   if (!inherits(kim_fit, "dynaNIRA_kim"))
     stop("`kim_fit` must be produced by fitKIM() (class = 'dynaNIRA_kim').")
+  .kim_check_fitted_nodes(kim_fit)
 
   intervention_type <- match.arg(intervention_type)
   method            <- match.arg(method)
@@ -450,9 +464,10 @@ runKIMNIRA <- function(kim_fit,
     decomposition <- .kim_node_effect_decomposition(node_changes, intervention_type)
     summary_df <- cbind(summary_df, decomposition)
     summary_df$benefit <- if(intervention_type=="alleviating") -summary_df$mean_diff else summary_df$mean_diff
-    summary_df$rank <- rank(-summary_df$benefit,ties.method="min")
-    summary_df$spillover_rank <- rank(-summary_df$spillover_benefit,ties.method="min",na.last="keep")
-    summary_df <- summary_df[order(-summary_df$benefit), ]
+    calibrated <- dose_scale == "probability" && calibrate_on == "stationary"
+    summary_df$rank <- .kim_benefit_rank(summary_df$benefit, calibrated)
+    summary_df$spillover_rank <- .kim_benefit_rank(summary_df$spillover_benefit, calibrated)
+    summary_df <- summary_df[order(summary_df$rank), ]
     rownames(summary_df) <- NULL
     result <- list(
       summary             = summary_df,
@@ -490,8 +505,8 @@ runKIMNIRA <- function(kim_fit,
       if (isTRUE(trajectory))
         message("  Note: exact paths are deterministic; kimPlotTrajectory() computes ",
                 "the stepwise path on demand, so none is stored here.")
-      message("  Done. Top-ranked target (exact; largest estimated benefit): [", result$ranked_targets[1], "]",
-              "  (effect = ", eff[result$ranked_targets[1]], ")")
+      message("  Top-ranked target(s) (exact): ",
+              paste(summary_df$node[summary_df$rank == 1L], collapse = ", "))
     }
     return(result)
   }
@@ -798,7 +813,8 @@ print.kim_nira_result <- function(x, ...) {
                       "spillover_contribution", "spillover_mean_diff",
                       "spillover_rank", "delta_p"), names(x$summary))
   print(x$summary[, cols, drop = FALSE], row.names = FALSE)
-  cat("\nTop-ranked target (largest estimated benefit; see kimStabilityBootstrap() for whether it is distinguishable from the others): [", x$ranked_targets[1], "]\n")
+  cat("\nTop-ranked target(s): ",
+      paste(x$summary$node[x$summary$rank == 1L], collapse = ", "), "\n", sep = "")
   cat("\nNote: mean_diff = change in mean activation rate (post-burn_in steps,\n")
   cat("      averaged over persons when population-average). delta_p = change in\n")
   cat("      the CONDITIONAL activation probability at the all-zero preceding\n")

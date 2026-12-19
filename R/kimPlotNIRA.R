@@ -109,7 +109,7 @@ kimPlotNIRA <- function(statresult,
         2 * stats::pnorm(-abs(mean(d) / se))
       }, numeric(1))
       pv_adj <- stats::p.adjust(pv, method = p_adjust)
-      # 显著性星号：p < .05 一颗，p < .01 两颗，p < .001 三颗（校正后）。
+      # One, two or three stars for adjusted p < .05, .01 or .001.
       pd$star[-1] <- .kim_star_label(pv_adj)
     }
   }
