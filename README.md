@@ -1,439 +1,258 @@
-# KimNIRA 0.4.2
+# KimNIRA 0.4.5.1
 
-**Kinetic Ising Model + NodeIdentifyR Algorithm**  
-用于**二元密集纵向数据**（如经验取样法 EMA / ESM）的动力学网络建模与稳态干预分析。
+KimNIRA fits a kinetic Ising model (KIM) to repeated binary observations and extends the NodeIdentifyR algorithm (NIRA) to temporal networks. It ranks simulated intervention targets by the projected change in the mean proportion of active symptoms under a sustained shift in one node’s intercept.
 
-KimNIRA 把"网络中心性"替换为"**干预效应**"：先拟合 kinetic Ising 模型（一阶、同步、带随机效应的滞后 logistic 转移模型），再用**精确稳态分布**或**配对蒙特卡洛**模拟对每个节点施加持续干预，按干预后系统平均激活率的下降幅度对靶点排序。
+The [source repository](https://github.com/kingfly51/KimNIRA) includes an empirical illustration. The [study materials](https://osf.io/wfjrn/) accompany the manuscript.
 
----
+## Installation
 
-## 目录
+Use R 4.1 or later. Choose one installation method. For the workbook example, install `readxl`. Network plots and the descriptive between-person network use `qgraph`.
 
-- [安装](#安装)
-- [数据要求](#数据要求)
-- [快速上手](#快速上手)
-- [拟合结果里最该先看的字段](#拟合结果里最该先看的字段)
-- [完整工作流](#完整工作流)
-- [导出函数速查表](#导出函数速查表)
-- [重要说明与常见坑](#重要说明与常见坑)
-- [参考教程](#参考教程)
-- [版本说明](#版本说明)
-
----
-
-## 安装
-
-### 1. 安装依赖
+### From GitHub
 
 ```r
-install.packages(c("lme4", "ggplot2", "tidyr", "graphics", "grDevices", "stats", "utils"))
-
-# 可选：画网络图、并行 bootstrap、测试
-install.packages(c("qgraph", "Matrix", "dplyr", "parallel", "testthat"))
+install.packages(c("remotes", "readxl", "qgraph"))
+remotes::install_github("kingfly51/KimNIRA")
 ```
 
-### 2. 安装 KimNIRA
+This command installs the version currently published on GitHub. The lag-order diagnostic inherits the person-mean option from version 0.4.5 onward. The examples below use the safeguards in 0.4.5.1. If GitHub still has an earlier version, install the local release.
 
-**从Github安装：**
+### From a local release
+
+Install the dependencies once. Run the installation command for your platform from the directory containing the downloaded archive.
 
 ```r
-# install.packages("devtools")
-devtools::install_github("kingfly51/KimNIRA")
+install.packages(c("lme4", "sandwich", "ggplot2", "tidyr", "readxl", "qgraph"))
+
+# Option A. Windows binary built using R 4.4.1
+install.packages("KimNIRA_0.4.5.1.zip", repos = NULL, type = "win.binary")
+
+# Option B. Source package for Windows, macOS or Linux
+# install.packages("KimNIRA_0.4.5.1.tar.gz", repos = NULL, type = "source")
 ```
 
-### 3. 开发模式（不安装，直接加载源码）
-
-```r
-pkgload::load_all("path/to/KimNIRA")
-```
-
-> 注意：开发模式下 `kimStabilityBootstrap(parallel = TRUE)` 需要 worker 能
-> `library(KimNIRA)`，即必须安装同版本；否则请用 `parallel = FALSE`。
-
-### 4. 验证安装
+### Run the example
 
 ```r
 library(KimNIRA)
-packageVersion("KimNIRA")   # 0.4.2
+packageVersion("KimNIRA")
+stopifnot(packageVersion("KimNIRA") >= "0.4.5.1")
 ```
 
----
+Download and extract the repository archive to get the [English tutorial](Empirical%20Illustration/tutorial_kimNIRA.R) and [example workbook](Empirical%20Illustration/ema_long.xlsx). The binary and source installation packages omit these files. Set your working directory to the extracted folder containing `DESCRIPTION` and `R/`, then run the tutorial.
 
-## 数据要求
+```r
+source("Empirical Illustration/tutorial_kimNIRA.R")
+```
 
-输入是**长格式**数据框，每行一次测量：
+The default workflow fits the model and computes exact projections. Optional sections are controlled by switches near the top of the script. For local development, use `pkgload::load_all(".")` in the package root. Parallel bootstrap workers require an installed copy of the same version.
 
-| 要求 | 说明 |
-|---|---|
-| 节点变量 | 多列 **0/1 二值**数值变量（缺失用 `NA`） |
-| 个体 ID | 一列被试标识（`id`） |
-| 时间索引 | `dayvar` + `beepvar`（推荐），或全局 `time` 列 |
-| 观测密度 | 每人至少 `min_obs`（默认 10）个有效滞后对 |
-| 转移类型 | 一步 = 相邻两次观测；`allow_overnight = FALSE` 只保留日内转移 |
+## Data and timing
 
-`fitKIM()` 会报告 `transition_types`，明确"一步"到底是什么间隔。**如果混有多种转移，多步轨迹的解释要谨慎。**
+Use long format with one row per assessment. Keep the original participant, day, and occasion identifiers even if some observations are missing. Each node must be numeric and coded 0 or 1. Use `NA` for missing values. Each participant needs at least `min_obs` eligible pairs, ten by default.
 
----
+Use `dayvar` and `beepvar` for scheduled assessments or `time` for an ordered time index. For data with two assessments per day, excluding overnight transitions retains morning-to-evening pairs. Check `fit$transition_types` before interpreting a model step. Repeated applications of a morning-to-evening transition do not represent successive calendar days.
 
-## 快速上手
+## Fit the model
+
+Run the example from the root of the downloaded repository. The example workbook is in the repository’s `Empirical Illustration` directory.
 
 ```r
 library(KimNIRA)
-library(readxl)
-
-ema_long <- read_excel("ema_long.xlsx")
+ema_long <- readxl::read_excel(file.path("Empirical Illustration", "ema_long.xlsx"))
 symptoms <- c("Dep", "Loneliness", "RIS", "Stress", "SA", "Anx")
 
 fit <- fitKIM(
-  data            = ema_long,
-  vars            = symptoms,
-  id              = "BH",
-  dayvar          = "dayvar",
-  beepvar         = "beepvar",
-  allow_overnight = FALSE,      # 只保留日内转移
-  between_person  = "re",       # 随机截距（默认）
-  screen          = "fdr",      # BH-FDR 边筛选（默认）
-  fdr_q           = 0.10,
-  estimate_between = TRUE,      # 顺便估计 between 网络
-  verbose         = TRUE
-)
-
-# 对每个节点做精确稳态干预，按缓解效应排序
-res <- runKIMNIRA(
-  fit,
-  method             = "exact",
-  intervention_type  = "alleviating",
-  intervention_sd    = 2,       # δ = 2 SD(h)，Lunansky et al. (2022) 默认
-  verbose            = FALSE
-)
-
-res$ranked_targets
-res$summary[, c("node", "benefit", "direct_benefit", "spillover_benefit", "rank")]
-```
-
----
-
-## 拟合结果里最该先看的字段
-
-| 字段 | 含义 |
-|---|---|
-| `fit$temporal_network` | 时间转移网络 **J**；`J[to, from]` = from 在 t 对 to 在 t+1 的影响 |
-| `fit$between_network` | 个体均值层面的 between 网络（`qgraph::EBICglasso`） |
-| `fit$h` | 节点截距（总体平均 logit 水平） |
-| `fit$support` | p×p 逻辑矩阵：哪些边通过筛选 |
-| `fit$stage1_beta` / `stage1_se` | 筛选阶段（未惩罚）的系数与标准误 |
-| `fit$stage1_p` | 筛选阶段的未校正双侧 Wald p 值（p×p；对角线也保存但不参与筛选） |
-| `fit$edge_table` | 非对角边的长表：`from`、`to`、`beta`、`se`、`p`、`selected` |
-| `fit$screen` / `screen_threshold` | 实际使用的筛选方式与阈值 |
-| `fit$n_lag_pairs` | 实际用于估计的滞后对数量 |
-| `fit$transition_types` | 保留下来的转移类型；确认"一步"是什么间隔 |
-| `fit$person_sd` | 每个节点个体截距的 SD |
-| `fit$person_constant` | 哪些人-节点结果恒定（截距主要靠收缩估计） |
-| `fit$node_fit_failed` | 哪些节点拟合失败 |
-| `fit$spectral_radius_star` | 线性化谱半径；≥ 1 提示可能接近临界状态 |
-
----
-
-## 完整工作流
-
-### 1. 拟合模型
-
-```r
-fit <- fitKIM(
   data = ema_long, vars = symptoms, id = "BH",
   dayvar = "dayvar", beepvar = "beepvar",
-  allow_overnight = FALSE,
-  between_person = "re",        # 或 "res"（随机截距 + 随机斜率）
-  screen = "fdr", fdr_q = 0.10,
-  estimate_between = TRUE, verbose = TRUE
+  allow_overnight = FALSE, min_obs = 10L,
+  between_person = "re", screen = "fdr", fdr_q = 0.10,
+  person_mean_adjustment = FALSE,
+  estimate_between = TRUE, verbose = FALSE
 )
+
+fit$n_lag_pairs
+fit$transition_types
+fit$temporal_network
+fit$between_network
+fit$node_fit_failed
 ```
 
-**`between_person`：**
+- `between_person = "re"` fits a random intercept for each outcome. Use `"res"` for random intercepts and slopes. With automatic slope structure, the model uses a diagonal covariance specification at six or more nodes.
+- `screen = "fdr"` applies Benjamini–Hochberg screening to off-diagonal coefficients. Alternatives are `"bonferroni"`, `"uncorrected"` and `"none"`. Autoregressive terms are retained. The second stage refits the selected model without penalization.
+- `estimate_between = TRUE` estimates a separate descriptive network by applying EBIC graphical lasso to correlations of participants’ symptom means. It does not enter the intervention calculation.
 
-- `"re"`：每个节点一个随机截距（默认，部分 pooling）。
-- `"res"`：在随机截距基础上加随机斜率（每人有自己的转移矩阵）。6 个节点以上默认 `slope_structure = "diag"`。
+By default, the temporal regressions use raw lagged states. The fitted coefficients may reflect both within-person variation and stable differences between participants. The random intercepts and the separate between-person network do not fully separate these sources of variation.
 
-**`screen`：**
+### Optional person-mean adjustment
 
-- `"fdr"`（默认）：BH-FDR 控制，阈值 `fdr_q`；
-- `"bonferroni"`：Bonferroni 校正，阈值 `alpha`；旧名 `"significance"` 仍可用但已弃用（会给出 warning）；
-- `"uncorrected"`：未校正双侧 `p <= alpha`（默认 0.05），不做多重比较控制；
-- `"none"`：不筛选，J 为稠密矩阵（兼容旧版行为）。
-
-### 2. 网络图与中心性
+Set `person_mean_adjustment = TRUE` in `fitKIM()` to enable this option. The default is `FALSE`. Both fitting stages include the person means of all lagged predictors as fixed covariates, alongside the raw states. Only off-diagonal lagged coefficients enter screening. For the twice-daily example, the means use mornings with eligible evening outcomes. When overnight transitions are included, eligible evening predictors also contribute. The last observation of a series cannot contribute as a predictor without an eligible outcome.
 
 ```r
-p_temporal <- kimPlotNetwork(fit, type = "temporal")
-p_between  <- kimPlotNetwork(fit, type = "between")
-kimPlotAllNetworks(fit)                 # 两张图并排
+fit_pm <- fitKIM(
+  data = ema_long, vars = symptoms, id = "BH",
+  dayvar = "dayvar", beepvar = "beepvar", allow_overnight = FALSE,
+  between_person = "re", screen = "fdr", fdr_q = 0.10,
+  person_mean_adjustment = TRUE, estimate_between = FALSE, verbose = FALSE
+)
+main <- runKIMNIRA(fit, method = "exact", verbose = FALSE)
+adjusted <- runKIMNIRA(fit_pm, method = "exact", delta = main$delta, verbose = FALSE)
+```
 
+The adjustment covariates are standardized for fitting. Estimates are returned on the original scale. A convergence error stops the adjusted fit. With common slopes, rewriting the model in terms of deviations from participant means and the means themselves yields coefficients J and J + G. The matrix G is stored in `fit_pm$person_mean_coefficients`. The means in `fit_pm$lag_person_means` are held fixed in all simulations and recalculated for participant bootstrap refits. For random-slope fits, only the raw lagged states have random slopes. The person means stay in the fixed part of the model. This adjustment leaves the conditional independence assumption unchanged.
+
+The example holds the logit dose fixed across fits. Applying the default dose rule separately can yield different doses because the dispersion of the intercepts can change. See the [person-mean sensitivity script](Empirical%20Illustration/person_mean_sensitivity.R) for both contrasts and an equal-probability comparison.
+
+### Inspect the fit
+
+| Output | Interpretation |
+|---|---|
+| `fit$J[i, j]` | Conditional lagged coefficient from node j to node i |
+| `fit$h` | Intercepts, denoted by *b* in the manuscript |
+| `fit$support`, `fit$edge_table` | Retained edges and first-stage off-diagonal screening results |
+| `fit$stage1_beta`, `fit$stage1_se`, `fit$stage1_p` | First-stage coefficients, standard errors and unadjusted Wald probabilities |
+| `fit$person_sd`, `fit$person_constant` | Intercept variation and participant–outcome combinations with no variation |
+| `fit$node_fit_failed` | Legacy record of failed outcomes. New fits stop on failure. |
+| `fit$spectral_radius_star` | Local linearization diagnostic |
+
+```r
+kimPlotNetwork(fit, type = "temporal")
+kimPlotNetwork(fit, type = "between")
 cent <- kimCentrality(fit, use_ggplot = TRUE)
-cent$temporal   # InStrength / OutStrength / InEI / OutEI
-cent$between    # Strength / Closeness / Betweenness / ExpectedInfluence
+cent$temporal
+cent$between
 ```
 
-> `kimPlotNetwork()` 依赖 `qgraph`；未安装时会提示。
+Node labels can include spaces or punctuation. If a fitted model fails to converge or cannot identify the requested lag coefficients, `fitKIM()` stops and names the outcome. Check for constant or duplicated predictors and sparse transitions. A singular random-effects fit is a separate warning that a variance may be near zero or a correlation near its boundary.
 
-### 3. 干预排序（NIRA）
-
-**固定 logit 剂量（默认）：**
+## Check contemporaneous dependence
 
 ```r
-res    <- runKIMNIRA(fit, method = "exact", intervention_type = "alleviating",
-                     intervention_sd = 2, verbose = FALSE)
-res_mc <- runKIMNIRA(fit, method = "mc",    intervention_type = "alleviating",
-                     intervention_sd = 2, verbose = FALSE)
+cont <- kimContemporaneousCheck(fit, ema_long, p_adjust = "holm")
+print(cont)
+cont$cluster_tests
+cont$tests
+cont$coefficients
+cont$cluster_se
+```
 
+For each response node, the reduced auxiliary logistic regression includes the lagged states, their person means, and the person means of the other response-occasion states. The full regression adds the other response-occasion states centered within participant. The joint test evaluates whether those additional coefficients are zero.
+
+For repeated measurements, use `cluster_tests`. The Wald test uses a participant-clustered HC1 covariance matrix with a finite-cluster adjustment. Its chi-squared approximation requires many independent participants. The conventional likelihood-ratio tests in `tests` ignore clustering. Holm adjustment applies separately across outcomes for each method. Check `status` for rank deficiencies or unavailable results. Rows of the coefficient and standard-error matrices index outcomes, and columns index same-occasion predictors.
+
+The synchronous KIM multiplies node-wise probabilities to obtain joint transition probabilities. Residual dependence calls this assumption into question. The diagnostic does not change the fitted model, identify causal direction or establish how rankings would change under another model.
+
+## Compare projected interventions
+
+```r
+res <- runKIMNIRA(
+  fit, method = "exact", intervention_type = "alleviating",
+  intervention_sd = 2, verbose = FALSE
+)
 res$ranked_targets
 res$summary[, c("node", "benefit", "direct_benefit", "spillover_benefit", "rank")]
-```
 
-**等概率剂量（每个靶点自身稳态激活概率下降 `target_dp`）：**
-
-```r
 res_prob <- runKIMNIRA(
-  fit,
-  method            = "exact",
-  dose_scale        = "probability",
-  target_dp         = 0.10,
-  calibrate_on      = "stationary",   # 或 "intercept"
-  intervention_type = "alleviating",
-  verbose           = FALSE
+  fit, method = "exact", intervention_type = "alleviating",
+  dose_scale = "probability", target_dp = 0.10, calibrate_on = "stationary",
+  verbose = FALSE
 )
+res_prob$ranked_targets
+kimPathwayDecomposition(res)
+kimPlotNIRA(res)
+kimPlotTrajectory(res, type = "node", target = res$ranked_targets[1])
 ```
 
-`exact` 精确求解有限状态链的稳态分布；`mc` 用配对蒙特卡洛近似。节点数较多（默认 `p > 12`）时精确引擎会拒绝运行，可改用 `method = "mc"` 或提高 `options(KimNIRA.max_exact_p = ...)`。
+The default dose applies the same logit shift to each candidate target in turn. The probability dose calibrates a separate shift to achieve the requested change in each target’s stationary activation probability. Direct benefit is the reduction at the target divided by the number of nodes. Spillover benefit is the summed reduction at the remaining nodes divided by the same number. Larger positive benefits indicate larger projected reductions. The ranking depends on the model and dose.
 
-### 4. 路径分解：为什么这个节点排第一
+For node-specific shifts, supply an unnamed vector in `fit$vars` order or name every entry exactly once. A scalar applies to all candidate targets. For exact calculations, benefits within 1e-12 of the largest value in a rank group share that rank. The tolerance is 1e-9 for stationary probability calibration because the shifts are obtained numerically. The reported benefit values retain their full precision. Use `res$summary$node[res$summary$rank == 1L]` to list all top-ranked targets.
+
+For an exact solution, the transition matrix has 2^p rows and 2^p columns. The default size limit is 12 nodes. For larger networks, use paired Monte Carlo simulation and examine numerical precision.
 
 ```r
-dc <- kimPathwayDecomposition(res)
-print(dc[, c("node", "effect_full", "direct", "spillover", "propagation",
-             "feedback", "self_persistence", "out_strength", "out_ei")],
-      digits = 3, row.names = FALSE)
+res_mc <- runKIMNIRA(fit, method = "mc", intervention_type = "alleviating",
+                     intervention_sd = 2, verbose = FALSE)
+kimMCError(res_mc, n_runs = 20)
 ```
 
-| 列 | 含义 |
-|---|---|
-| `effect_full` | 完整网络的效应（负号 = 缓解） |
-| `direct` | 目标节点自身变化 / p |
-| `spillover` | 其余节点变化 / p |
-| `propagation` | 删除目标出边后效应减少的量 |
-| `feedback` | 删除指向目标的入边后效应减少的量 |
-| `self_persistence` | 删除目标自回归边后效应减少的量 |
-| `rank_nira` / `rank_out_strength` / `half_time` | 排序对照与半效应时间 |
-
-### 5. NIRA 图与轨迹图
+## Sampling uncertainty and model diagnostics
 
 ```r
-p_nira <- kimPlotNIRA(res, perturbation_type = "alleviating")
-p_nira_spill <- kimPlotNIRA(res, perturbation_type = "alleviating",
-                            effect = "spillover")
-
-# MC 结果可用 p_adjust 控制多重比较（默认 "BH"）
-p_nira_mc <- kimPlotNIRA(res_mc, perturbation_type = "alleviating",
-                         p_adjust = "bonferroni")
-
-p_summary <- kimPlotTrajectory(res, type = "summary")
-p_node    <- kimPlotTrajectory(res, type = "node", target = res$ranked_targets[1])
-p_diff    <- kimPlotTrajectory(res, type = "diff")
-p_panel   <- kimPlotTrajectory(res, type = "panel")
-p_spag    <- kimPlotTrajectory(res_mc, type = "spaghetti", n_traces = 50)
-```
-
-> `type = "spaghetti"` 只有 MC 结果支持；exact 结果没有随机轨迹。
-> `type = "node"` 图中**蓝色实线 = 干预靶点**（图例显示 `Baseline / Intervention / Target`）。
-
-### 6. 稳定性（被试重抽样 bootstrap）
-
-```r
-boot <- kimStabilityBootstrap(
-  obj      = res,
-  data     = ema_long,
-  n_boot   = 100,          # 正式分析建议 ≥ 1000
-  seed     = 2025,
-  parallel = TRUE,
-  ncores   = 6,
-  progress = TRUE
-)
-
+boot <- kimStabilityBootstrap(res, data = ema_long, n_boot = 100,
+                              seed = 2025, parallel = FALSE)
 kimPlotStability(boot, high = length(symptoms))
-kimDeltaPlot(boot)         # 效应柱状图 + 95% 区间 + 星号
+kimDeltaPlot(boot)
+
+land <- kimBistability(res)
+land$count_distribution
+land$interventions
+kimPlotLandscape(land, per_state = FALSE, type = "potential")
+kimMixing(fit)
+kimPhaseStability(land, threshold = 3)
+kimPersonPhaseStability(res, target = "Loneliness", threshold = 3)
 ```
 
-这是**抽样不确定性**的正确来源（对被试重抽样并重新拟合）。`parallel = TRUE` 要求 worker 已安装同版本 KimNIRA。
+The bootstrap resamples participants and refits the model. Monte Carlo error describes numerical variability. Neither addresses misspecification of the joint transition probabilities.
 
-### 7. 蒙特卡洛误差（数值精度）
+A network state is one binary configuration. The stationary distribution assigns probabilities to configurations. For the landscape, probabilities are grouped by the active symptom count *K* and averaged over participants. The plotted potential is −log P(*K*). A shallow second minimum in a population curve does not establish individual bistability or switching rates.
+
+### Check the incremental value of a second lag
+
+Starting with 0.4.5, `kimMarkovCheck()` automatically reads the person-mean option from the settings saved by `fitKIM()`. Set it once in the main fit. The diagnostic compares a lag-1 model and a joint lag-1/lag-2 model on identical complete triplets and within-participant validation blocks.
+
+| Option saved by `fitKIM()` | Lag-1 regression | Joint regression |
+|---|---|---|
+| `FALSE` or a legacy fit with no setting | Raw lag-1 states | Raw lag-1 and lag-2 states |
+| `TRUE` | Raw lag-1 states and their participant means | Both sets of raw lagged states and separate participant means for each lag |
+
+For every fold, participant means are recomputed using only the training triplets left after the validation block and its `cv_gap` buffer are removed. The same training means and scaling parameters are used for held-out observations. Means stored by the full-data fit are never used for validation. Means and optional response-time context are fixed effects under both `"re"` and `"res"`. Only raw lagged states can have random slopes.
+
+Both regressions include all predictors for the corresponding lag orders. They do not reuse the main model's selected edge set. With adjustment enabled, the gain describes the joint contribution of lag-2 states and their training-fold means.
+
+The following example assumes a separate data frame `study` with the named columns and enough eligible within-day triplets. The supplied twice-daily workbook cannot be used with this timing rule. Keep overnight transitions excluded when required by the research design.
 
 ```r
-mc_err <- kimMCError(res_mc, n_runs = 20)
-mc_err$stat    # effect / mc_sd / mc_se_mean / ±2 SD 区间
-mc_err$plot    # 柱状图 + 误差棒
+fit3 <- fitKIM(
+  data = study, vars = symptoms, id = "BH",
+  dayvar = "dayvar", beepvar = "beepvar", allow_overnight = FALSE,
+  between_person = "re", person_mean_adjustment = TRUE,
+  estimate_between = FALSE, verbose = FALSE
+)
+check3 <- kimMarkovCheck(fit3, study, n_folds = 5L, cv_gap = 2L)
+check3$settings$person_mean_adjustment
+check3$overall
+check3$nodes
+check3$fit_diagnostics
 ```
 
-> `kimMCError` 衡量的是**一次 MC 运行的随机波动**，不是抽样不确定性。
+A positive gain means that the joint model reduced held-out log loss. This comparison concerns interpolation within previously observed participants. It cannot establish the Markov property. Check `complete`, `issue_details` and the fit diagnostics before interpreting a recommendation.
 
-### 8. 模型诊断
+## Additional functions
 
-```r
-# 混合 / 弛豫时间
-mix <- kimMixing(fit)
-print(mix)                 # 关注 relaxation；决定多步轨迹需要多少步
-
-# 稳态景观 / 双稳性
-land <- kimBistability(fit)
-print(land)
-
-kimPlotLandscape(land, per_state = TRUE, type = "probability")
-
-# 各条件（基线 + 干预）的 Cui et al. (2026) 相稳定性指标
-ps <- kimPhaseStability(land)
-print(ps)                         # stability1, stability2, stability_diff
-kimPhaseStability(land, threshold = 3)  # 固定截断值
-
-# 逐被试的 Cui 相稳定性（与个体层面变量做相关时用）
-pp <- kimPersonPhaseStability(fit, threshold = 3)
-head(pp)                          # n_persons x 4: id + stability1/2/diff
-table(attr(pp, "status"))         # 每人的求解 / 相状态
-
-# 干预后的逐被试稳定性：直接传入 runKIMNIRA() 结果
-pp_iv <- kimPersonPhaseStability(res, target = res$ranked_targets[1],
-                                 threshold = 3)
-head(pp_iv)
-head(attr(pp_iv, "baseline"))     # 同一批人的基线
-head(attr(pp_iv, "change"))       # post - baseline
-
-# 同期依赖（条件独立假设）
-cont <- kimContemporaneousCheck(fit, ema_long)
-print(cont)
-
-# 一阶马尔可夫检验（预测性敏感性分析）
-mk <- kimMarkovCheck(fit, ema_long)
-print(mk)
-```
-
-`land$count_distribution`、`land$modes`、`land$spectral`、`land$interventions` 分别给出激活数分布、众数与势垒、谱证据、各干预对景观的影响。
-
-### 9. 剂量-反应与仿真验证
-
-```r
-dose <- kimDoseResponse(fit, target_dp = 0.10, calibrate_on = "stationary")
-kimPlotDoseResponse(dose)
-
-# 仿真研究：已知真实转移矩阵时评估边筛选
-kimSelectionStats(fit, truth = J_true)
-
-# 随机排序下各恢复指标的期望（机会水平）
-kimChanceLevel(p = length(symptoms), k = 3L)
-```
-
-### 10. 底层工具（一般不直接调用）
-
-```r
-kim_compute_delta(fit, intervention_sd = 2, intervention_type = "alleviating")
-kim_delta_prob_table(fit, delta)
-kim_init_states(h, n_sim = 5000)
-kim_step(state, J, h)
-kim_trajectory(J, h, n_steps = 30, n_sim = 5000)
-```
-
----
-
-## 导出函数速查表
-
-| 函数 | 作用 |
+| Task | Functions |
 |---|---|
-| `fitKIM()` | 拟合 KIM（随机截距/随机斜率 + 边筛选） |
-| `kimSelectionStats()` | 对照真实网络评估边筛选（TP/FP/FN/TN、灵敏度、特异度、F1） |
-| `runKIMNIRA()` | 精确或 MC 的 NIRA 干预排序 |
-| `kim_compute_delta()` | 计算固定 logit 剂量的截距位移 δ |
-| `kim_delta_prob_table()` | 各节点激活概率变化表 |
-| `kim_init_states()` | 按独立分布抽样初始状态 |
-| `kim_step()` | KIM 单步状态更新 |
-| `kim_trajectory()` | 模拟完整 KIM 轨迹 |
-| `kimStabilityBootstrap()` | 被试重抽样稳定性（含 p 值） |
-| `kimMCError()` | MC 运行间误差 |
-| `kimMarkovCheck()` | 一阶 vs 高阶滞后的预测性检验 |
-| `kimCentrality()` | 时间/个体间网络中心性 |
-| `kimPlotNetwork()` | 单张网络图（temporal / between） |
-| `kimPlotAllNetworks()` | 两张网络图并排 |
-| `kimPlotNIRA()` | NIRA 效应连线图（总效应 / 溢出效应） |
-| `kimPlotStability()` | 排名稳定性堆叠柱状图 |
-| `kimPlotTrajectory()` | 轨迹图（summary / node / diff / panel / spaghetti） |
-| `kimDeltaPlot()` | 效应柱状图 + CI + 显著性星号 |
-| `kimBistability()` | 稳态景观、众数、势垒、谱证据 |
-| `kimPhaseStability()` | 各条件（基线/干预）的 Cui et al. (2026) 相稳定性指标 |
-| `kimPersonPhaseStability()` | 逐被试 Cui 相稳定性；也可对 `runKIMNIRA()` 结果算干预后逐人指标（n_persons × 4） |
-| `kimPlotLandscape()` | 景观图（势能 / 概率） |
-| `kimMixing()` | 第二特征值模与弛豫时间 |
-| `kimDoseResponse()` | 剂量-反应与等概率剂量排序 |
-| `kimPlotDoseResponse()` | 剂量-反应图 |
-| `kimPathwayDecomposition()` | 敲除分解（direct / spillover / propagation / feedback / self-persistence） |
-| `kimChanceLevel()` | 仿真恢复指标的机会水平 |
-| `kimContemporaneousCheck()` | 同期依赖检验 |
+| Evaluate a range of doses | `kimDoseResponse()`, `kimPlotDoseResponse()` |
+| Calculate and inspect intercept shifts | `kim_compute_delta()`, `kim_delta_prob_table()` |
+| Compare selection results with known simulation parameters | `kimSelectionStats()` |
+| Compute chance agreement | `kimChanceLevel()` |
+| Generate binary trajectories | `kim_init_states()`, `kim_step()`, `kim_trajectory()` |
 
-另有 5 个 S3 `print` 方法：`kim_nira_result`、`kim_stability_bootstrap`、`kim_markov_check`、`kim_bistability`、`kim_dose_response`。
+See the package help for individual arguments, for example `?kimContemporaneousCheck`. The repository includes a longer example in `Empirical Illustration/tutorial_kimNIRA.R`.
 
----
+## Version history
 
-## 重要说明与常见坑
+- **0.4.5.1** checks node fits, preserves node labels and support ordering, validates dose names, and prevents close doses from overwriting each other. It also handles numerical ties in exact rankings and the direction of pathway benefits when some shifts are zero. Response nodes are excluded from validation context predictors.
+- **0.4.5** makes `kimMarkovCheck()` inherit `person_mean_adjustment` from `fitKIM()`. Adjustment is fold-specific and remains off for legacy fits and unadjusted models.
 
-1. **MC 的 p 值 ≠ 抽样推断。** `kimPlotNIRA()` 对 MC 结果的星号来自配对 z 检验，反映的是**蒙特卡洛精度**（轨迹数越多，p 越小）。抽样不确定性请用 `kimStabilityBootstrap()`。
-2. **exact 结果没有 p 值、不画星号。** 这是确定性计算，`p_adjust` 会被忽略。
-3. **"一步"是观测间隔，不是日历天。** 若排除跨夜转移，模型时间不能直接换算成天数。
-4. **景观单峰 ≠ 才能做稳态干预。** 稳态干预对双稳系统同样可算；单峰真正支持的是"稳态均值有代表性、有限时间≈稳态、无阈值响应"。
-5. **`type = "node"` 的蓝色线是靶点**；不再用 `[target]` 文字后缀。
-6. **bootstrap 会重拟合模型**，耗时较长；先用小 `n_boot` 试跑。
-7. **`options(KimNIRA.max_exact_p = 12)`** 是精确引擎的软上限（内存 8·4^p 字节）；超过请用 MC。
+- **0.4.4.1** excludes autoregressive positions from the true-negative count when scoring cross-symptom edges. The scorer aligns row and column labels independently. Optional person-mean adjustment remains off by default.
 
----
+- **0.4.4** adds optional person-mean adjustment to `fitKIM()`. It is off by default.
 
-## 参考教程
-
-完整可运行脚本随包安装，位于：
-
-```r
-system.file("tutorials/tutorial_kimNIRA.R", package = "KimNIRA")
-```
-
-脚本以 `CC/ema_long.xlsx`（117 名被试、6 个症状、日内 beep 数据）为例，覆盖从拟合、NIRA 排序、路径分解、轨迹图、bootstrap、诊断到拼图的全部流程。
-
----
-
-## 版本说明
-
-**0.4.2 的主要变化：**
-
-- 新增导出函数 `kimPersonPhaseStability()`：逐被试的 Cui et al. (2026) 相稳定性，
-  返回 n_persons × 4 数据框（`id`, `stability1`, `stability2`, `stability_diff`）；
-- `kimPersonPhaseStability()` 新增 `target` / `delta` 参数，可直接传入
-  `runKIMNIRA()` 的结果，得到逐被试的**干预后**相稳定性；
-  `attr(x, "baseline")` 与 `attr(x, "change")` 给出基线和个体变化量；
-- 干预后的逐人 q 混合与 `kimBistability(res)` 完全一致；
-- `.kim_patterns()` 额外返回 `pattern`，用于逐人计算时按模式去重；
-- 回归测试新增逐人维度、数值一致性、干预后维度、delta 复用、
-  baseline/change 恒等式与参数校验。
-
-**0.4.1 的主要变化：**
-
-- 返回对象新增 `stage1_p`（未校正双侧 Wald p 值矩阵）和 `edge_table`（非对角边长表，含 `p` 列）；
-- 新增边筛选方式 `screen = "uncorrected"`（`p <= alpha`，不做多重比较校正）；
-- `screen = "significance"` 重命名为 `"bonferroni"`；旧名保留为弃用别名，旧脚本与已保存 fit 仍可运行；
-- `kimStabilityBootstrap()` 会把旧 fit 中的 `"significance"` 归一化为 `"bonferroni"`，避免重复 warning。
-
-**0.4.0 的主要变化：**
-
-- 估计结构改为 **两阶段**：先做边筛选（BH-FDR / Bonferroni / 不筛选），再对保留的边**无惩罚重估**；
-- 移除 L1 罚路径、`glmnet` 依赖、`between_person = "pooled"`；
-- 新增 `screen`、`stage1_beta`、`stage1_se`、`support`、`screen_threshold`；
-- `kimMarkovCheck()` 不再有惩罚分支；
-- `kimPlotNIRA()` 新增 `p_adjust`；
-- `kimPlotTrajectory(type = "node")` 用蓝色线标识靶点并加图例；
-
-
----
+- **0.4.3** adds participant-clustered Wald tests and standard errors while retaining the conventional likelihood-ratio output.
+- **0.4.2** adds participant-level phase stability summaries before and after intervention.
+- **0.4.1** adds an off-diagonal edge table and an unadjusted screening option.
+- **0.4.0** introduces two-stage selection and re-estimation.
 
 ## License
 
-GPL-3
+GPL-3.
