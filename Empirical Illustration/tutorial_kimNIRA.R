@@ -233,7 +233,7 @@ land$spectral              # Second eigenvalue modulus and relaxation time
 # land2$interventions
 
 # Reuse the fitted model and the doses from the exact NIRA analysis.
-land_iv <- kimBistability(res)
+land_iv <- kimBistability(res,min_barrier = 0.01)
 land_iv$interventions      # Changes in activation, modes and barriers by target
 
 # land_iv$count_distribution[land_iv$count_distribution$condition == "Loneliness", ]
